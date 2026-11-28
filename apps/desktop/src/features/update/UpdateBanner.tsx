@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
+import { invoke } from "@tauri-apps/api/core";
 import { Download, X } from "lucide-react";
 import { desktopBridgeAvailable } from "../../lib/tauri";
 
@@ -27,10 +28,13 @@ export default function UpdateBanner() {
     setError(null); setProgress(0);
     let total = 0; let done = 0;
     try {
-      await update.downloadAndInstall((e) => {
+      await update.download((e) => {
         if (e.event === "Started") total = e.data.contentLength ?? 0;
         if (e.event === "Progress") { done += e.data.chunkLength; if (total) setProgress(Math.round((done / total) * 100)); }
       });
+      // Chel's job object would kill the installer when Chel closes; release it first.
+      await invoke("prepare_update").catch(() => undefined);
+      await update.install();
       await relaunch();
     } catch (reason) { setError(String(reason)); setProgress(null); }
   }

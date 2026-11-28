@@ -5,6 +5,10 @@
 //! agy…) joins the same job, so when Chel exits — normally, by crash or from
 //! Task Manager — Windows closes the job and terminates all of them.
 
+/// The job handle, kept for the whole life of Chel (0 = none).
+#[cfg(windows)]
+static JOB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(windows)]
 pub fn kill_children_on_exit() {
     use windows_sys::Win32::System::JobObjects::{
@@ -20,6 +24,8 @@ pub fn kill_children_on_exit() {
         let ok = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32);
         if ok == 0 || AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
             tracing::warn!("não foi possível ligar o encerramento automático dos processos filhos");
+        } else {
+            JOB.store(job as usize, std::sync::atomic::Ordering::SeqCst);
         }
         // The handle is intentionally kept open for the whole life of Chel; the OS closes it on exit.
     }
@@ -27,6 +33,24 @@ pub fn kill_children_on_exit() {
 
 #[cfg(not(windows))]
 pub fn kill_children_on_exit() {}
+
+/// Before an update: the installer is started by Chel, so it is inside the job too.
+/// Clearing KILL_ON_JOB_CLOSE lets it survive Chel closing and finish the update.
+#[cfg(windows)]
+pub fn release_children_on_exit() {
+    use windows_sys::Win32::System::JobObjects::{
+        JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    };
+    let job = JOB.load(std::sync::atomic::Ordering::SeqCst);
+    if job == 0 { return; }
+    unsafe {
+        let info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        SetInformationJobObject(job as _, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn release_children_on_exit() {}
 
 #[cfg(all(test, windows))]
 mod tests {

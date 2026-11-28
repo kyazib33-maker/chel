@@ -558,6 +558,12 @@ async fn verify_audit_journal(audit: State<'_, AuditJournal>) -> Result<bool, St
     audit.verify().await.map_err(|e| e.to_string())
 }
 
+/// Called right before installing an update, so the installer is not killed when Chel closes.
+#[tauri::command]
+fn prepare_update() {
+    job::release_children_on_exit();
+}
+
 /// Which of these programs are on PATH (used to offer only installed ACP agents).
 #[tauri::command]
 async fn installed_programs(names: Vec<String>) -> Vec<String> {
@@ -1457,7 +1463,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
-            start_agent_task, installed_programs, cancel_task, list_tasks,
+            start_agent_task, installed_programs, prepare_update, cancel_task, list_tasks,
             skills::list_skills, skills::import_skills, skills::default_workspace, quota::read_quotas, quota::model_catalog, publish_chat_state,
             remember_project_memory, search_project_memory, list_project_memory, delete_project_memory,
             list_model_pricing, configure_model_pricing, estimate_model_cost, compile_and_save_delegation_workflow, verify_audit_journal,
