@@ -3,7 +3,7 @@ import type { ModelCatalog, ProviderId, ProviderQuota, RouteRecommendation, Task
 export type Quality = "economy" | "balanced" | "maximum";
 export type Attempt = { provider: ProviderId; taskId: string; sessionId?: string; model?: string | null; modelName?: string };
 export type Turn = { id: string; prompt: string; route: RouteRecommendation | null; attempts: Attempt[]; error: string | null; notes: string[]; at: number; answer?: string; steps?: string[]; cwd?: string; denials?: Denial[]; retried?: boolean };
-export type Chat = { id: string; title: string; turns: Turn[]; folder: string; quality: Quality; updatedAt: number; pinned?: boolean; grants?: { dirs: string[]; tools: string[] } };
+export type Chat = { id: string; title: string; turns: Turn[]; folder: string; quality: Quality; updatedAt: number; pinned?: boolean; auto?: boolean; grants?: { dirs: string[]; tools: string[] } };
 /** Something the AI tried to do and was blocked from, waiting for the user's OK. */
 export type Denial = { tool: string; target: string; dir: string | null };
 export type Subagent = { id: string; taskId: string; description: string; kind: string; done: boolean };
@@ -125,6 +125,23 @@ export const CHEL_NOTE = [
   "Responda em português, de forma simples e direta.",
 ].join("\n");
 
+const clip = (s: string, n: number) => { const t = s.replace(/\s+/g, " ").trim(); return t.length > n ? `${t.slice(0, n)}…` : t; };
+
+/**
+ * Tiny catch-up for an AI that did not take part in the latest turns (after a switch):
+ * only the turns it missed, at most 2, each clipped — roughly 300 tokens at most.
+ */
+export function handoffNote(missed: Turn[], answerOf: (t: Turn) => string): string {
+  const recent = missed.filter((t) => t.prompt.trim()).slice(-2);
+  if (!recent.length) return "";
+  const lines = recent.map((t) => {
+    const who = t.attempts[t.attempts.length - 1]?.provider;
+    const answer = clip(answerOf(t), 350);
+    return `- Usuário: ${clip(t.prompt, 200)}${answer ? `\n  ${who ? names[who] : "IA"}: ${answer}` : ""}`;
+  });
+  return `Resumo do que veio antes nesta conversa (outra IA respondeu; os arquivos da pasta já refletem o trabalho feito):\n${lines.join("\n")}`;
+}
+
 function content(d: Record<string, any>): string | null {
   const text = (d.message?.content ?? []).filter((c: { type: string }) => c.type === "text").map((c: { text: string }) => c.text).join("");
   return text || null;
@@ -139,10 +156,11 @@ export function effortFor(complexity: string | undefined): string {
 }
 
 /** Picks the cheapest model that fits the task's complexity — never a top-tier one. */
-export function chooseModel(provider: ProviderId, complexity: string | undefined, catalog: ModelCatalog | null, quotas: ProviderQuota[]): { id: string | null; name: string } {
+export function chooseModel(provider: ProviderId, complexity: string | undefined, catalog: ModelCatalog | null, quotas: ProviderQuota[], hasHistory = false): { id: string | null; name: string } {
   const effort = effortFor(complexity);
   if (provider === "claude_code") {
-    const alias = complexity === "low" ? "haiku" : complexity === "high" ? "opus" : "sonnet";
+    // Haiku only opens a brand-new chat; mid-conversation it loses the thread.
+    const alias = complexity === "low" && !hasHistory ? "haiku" : complexity === "high" ? "opus" : "sonnet";
     return { id: alias, name: prettyModel(alias) };
   }
   if (provider === "codex") {
@@ -167,8 +185,11 @@ export function requestedProvider(prompt: string): ProviderId | null {
   const p = prompt.toLowerCase();
   const target = "(claude|codex|gpt|chatgpt|antigravity|agy|gemini)";
   const asked = p.match(new RegExp(`(?:^|\\s)@${target}\\b`)) ??
-    p.match(new RegExp(`\\b(?:us[ae]r?|utiliz[ae]r?|com|pelo|pela|via|chama|chamar|pede pr[ao]|pe[çc]a pr[ao]|troc[ae]r? (?:para|pro|pra)|mud[ae]r? (?:para|pro|pra)|pass[ae]r? (?:para|pro|pra)|vai de|agora (?:o|com o))\\s+(?:o\\s+|a\\s+)?${target}\\b`));
+    // Only an explicit request, at the start of a sentence/clause — "compara com o Claude" must not switch AI.
+    p.match(new RegExp(`(?:^|[.!?;:,\\n]|\\b(?:e|mas|então|entao|depois|agora)\\b)\\s*(?:por favor,?\\s*)?(?:us[ae]r?|utiliz[ae]r?|chama|chamar|pede pr[ao]|pe[çc]a pr[ao]|troc[ae]r? (?:para|pro|pra)|mud[ae]r? (?:para|pro|pra)|pass[ae]r? (?:para|pro|pra)|vai de|com o)\\s+(?:o\\s+|a\\s+)?${target}\\b`));
   if (!asked) return null;
+  // "Se eu falar: troca para o Codex, ele troca?" is a question about switching, not a request (an @mention still counts).
+  if (!asked[0].includes("@") && /\?\s*$/.test(p)) return null;
   const who = asked[asked.length - 1];
   return who === "claude" ? "claude_code" : who === "codex" || who === "gpt" || who === "chatgpt" ? "codex" : "antigravity";
 }

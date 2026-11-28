@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { cancelTask, defaultWorkspace, desktopBridgeAvailable, launchAgent, onRemoteChatCommand, publishChatState, modelCatalog, readQuotas, recommendAgentRoute, type ModelCatalog, type ProviderId, type ProviderQuota, type TaskEvent, type TaskSnapshot } from "../../lib/tauri";
-import { CHEL_NOTE, chooseModel, effortFor, finished, splitAnswer, names, newChat, prettyModel, readStreams, requestedProvider, titleFrom, type Chat, type Turn } from "./engine";
+import { CHEL_NOTE, chooseModel, effortFor, finished, splitAnswer, names, newChat, prettyModel, handoffNote, readStreams, requestedProvider, titleFrom, type Chat, type Turn } from "./engine";
 
 function load<T>(key: string, fallback: T): T { try { const v = localStorage.getItem(key); return v ? JSON.parse(v) as T : fallback; } catch { return fallback; } }
 function save(key: string, value: unknown) { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* ignore */ } }
@@ -75,6 +75,16 @@ export function useChats(tasks: TaskSnapshot[], events: TaskEvent[]) {
     setChats((all) => all.map((c) => { const turns = c.turns.map(update); return turns.some((t, i) => t !== c.turns[i]) ? { ...c, turns } : c; }));
   }, [streams, chats]);
 
+  /** Resume this AI's own session in the chat, plus a short summary of the turns it never saw. */
+  function contextFor(earlier: Turn[], provider: ProviderId): { resumeId: string | null; note: string } {
+    const finalOf = (t: Turn) => t.attempts[t.attempts.length - 1];
+    const resumeId = [...earlier].reverse().map(finalOf).find((a) => a?.sessionId && a.provider === provider)?.sessionId ?? null;
+    const answered = earlier.map((t) => finalOf(t)?.provider);
+    const missed = earlier.filter((_, i) => i > answered.lastIndexOf(provider) && answered[i] !== provider);
+    const handoff = handoffNote(missed, (t) => { const a = finalOf(t); return (a && splitAnswer(streams.replies.get(a.taskId) ?? [], streams.finals.get(a.taskId)).answer) || t.answer || ""; });
+    return { resumeId, note: handoff ? `${CHEL_NOTE}\n\n${handoff}` : CHEL_NOTE };
+  }
+
   // When an AI fails before answering, hand the message to the next AI that still has quota.
   useEffect(() => {
     for (const chat of chats) for (const turn of chat.turns) {
@@ -89,7 +99,10 @@ export function useChats(tasks: TaskSnapshot[], events: TaskEvent[]) {
       const effort = effortFor(turn.route.complexity);
       const chosen = chooseModel(next, turn.route.complexity, catalog.current, quotasRef.current);
       patchTurn(chat.id, turn.id, (t) => ({ ...t, attempts: [...t.attempts, { provider: next, taskId: "pending", model: chosen.id, modelName: chosen.name }], notes: [...t.notes, `${names[last.provider]} não conseguiu (${why}). Tentando com ${names[next]}…`] }));
-      void launchAgent({ provider: next, prompt: turn.prompt, cwd: turn.cwd || chat.folder || fallbackDir, model: chosen.id, effort, display_name: `${names[next]} · ${chat.title}`, add_dirs: chat.grants?.dirs ?? [], allowed_tools: chat.grants?.tools ?? [], system_note: CHEL_NOTE })
+      const cwd = turn.cwd || chat.folder || fallbackDir;
+      const earlier = chat.turns.slice(0, chat.turns.findIndex((t) => t.id === turn.id)).filter((t) => (t.cwd ?? cwd) === cwd);
+      const ctx = contextFor(earlier, next);
+      void launchAgent({ provider: next, prompt: turn.prompt, cwd, model: chosen.id, effort, display_name: `${names[next]} · ${chat.title}`, resume_id: ctx.resumeId, add_dirs: chat.grants?.dirs ?? [], allowed_tools: chat.grants?.tools ?? [], system_note: ctx.note, auto_mode: !!chat.auto })
         .then((taskId) => patchTurn(chat.id, turn.id, (t) => ({ ...t, attempts: t.attempts.map((a) => a.taskId === "pending" ? { ...a, taskId } : a) })))
         .catch((reason) => patchTurn(chat.id, turn.id, { error: String(reason) }));
     }
@@ -124,21 +137,20 @@ export function useChats(tasks: TaskSnapshot[], events: TaskEvent[]) {
           const pick = order.find(hasQuota);
           if (!pick) { update({ route, error: "Todas as IAs estão sem cota agora. Veja ao lado quando cada uma volta." }); return; }
           if (pick !== route.provider) notes.push(`${names[route.provider]} está sem cota; usando ${names[pick]}.`);
-          if (previous && previous.provider !== pick) notes.push(`${names[previous.provider]} está sem cota; seguindo com ${names[pick]}, sem o histórico anterior.`);
+          if (previous && previous.provider !== pick) notes.push(`${names[previous.provider]} está sem cota; seguindo com ${names[pick]}, com um resumo curto do histórico.`);
           provider = pick;
         }
       }
-      // Continue this AI's own earlier conversation in this chat, if there is one.
-      const resumeId = lastOf(provider)?.sessionId ?? null;
+      const { resumeId, note } = contextFor(sameFolder, provider);
       // A short follow-up ("ok", "???") must not drop the conversation to a weaker model.
       const rank = { low: 0, medium: 1, high: 2 } as const;
       const before = chat.turns.map((t) => t.route?.complexity).filter(Boolean) as Array<keyof typeof rank>;
       const complexity = [route.complexity as keyof typeof rank, ...before].reduce((a, b) => (rank[b] ?? 0) > (rank[a] ?? 0) ? b : a, "low" as keyof typeof rank);
       const effort = effortFor(complexity);
-      const chosen = chooseModel(provider, complexity, catalog.current, quotasRef.current);
+      const chosen = chooseModel(provider, complexity, catalog.current, quotasRef.current, sameFolder.length > 0);
       update({ route: { ...route, complexity, provider, model: chosen.id, effort }, notes });
       const taskId = await launchAgent({ provider, prompt, cwd: workDir, model: chosen.id, effort, display_name: `${names[provider]} · ${chat.title === "Nova conversa" ? titleFrom(prompt) : chat.title}`, resume_id: resumeId,
-        add_dirs: chat.grants?.dirs ?? [], allowed_tools: chat.grants?.tools ?? [], system_note: CHEL_NOTE });
+        add_dirs: chat.grants?.dirs ?? [], allowed_tools: chat.grants?.tools ?? [], system_note: note, auto_mode: !!chat.auto });
       update({ attempts: [{ provider, taskId, model: chosen.id, modelName: chosen.name }] });
     } catch (reason) { update({ error: String(reason) }); }
     finally { setBusy((b) => ({ ...b, [chatId]: false })); }
@@ -173,11 +185,12 @@ export function useChats(tasks: TaskSnapshot[], events: TaskEvent[]) {
   const setFolder = (id: string, folder: string) => patchChat(id, (c) => ({ ...c, folder }));
   const renameChat = (id: string, title: string) => { const t = title.trim(); if (t) patchChat(id, (c) => ({ ...c, title: t })); };
   const togglePin = (id: string) => patchChat(id, (c) => ({ ...c, pinned: !c.pinned }));
+  const toggleAuto = (id: string) => patchChat(id, (c) => ({ ...c, auto: !c.auto }));
 
   // ---- Phone access: publish the conversations and run commands sent by paired phones.
   const snapshot = useMemo(() => {
     const view = chats.map((c) => ({
-      id: c.id, title: c.title, folder: c.folder, pinned: !!c.pinned, updatedAt: c.updatedAt,
+      id: c.id, title: c.title, folder: c.folder, pinned: !!c.pinned, auto: !!c.auto, updatedAt: c.updatedAt,
       turns: c.turns.slice(-60).map((t) => {
         const last = t.attempts[t.attempts.length - 1];
         const task = last && tasks.find((x) => x.task_id === last.taskId);
@@ -223,6 +236,7 @@ export function useChats(tasks: TaskSnapshot[], events: TaskEvent[]) {
       case "delete_chat": if (chatId) removeChat(chatId); break;
       case "rename_chat": if (chatId && typeof cmd.title === "string") renameChat(chatId, cmd.title); break;
       case "pin_chat": if (chatId) togglePin(chatId); break;
+      case "toggle_auto": if (chatId) toggleAuto(chatId); break;
       case "allow_retry": if (chatId && typeof cmd.turn_id === "string") allowAndRetry(chatId, cmd.turn_id); break;
       case "set_folder": if (chatId && typeof cmd.folder === "string") setFolder(chatId, cmd.folder); break;
       case "cancel": if (typeof cmd.task_id === "string") void cancelTask(cmd.task_id); break;
@@ -235,5 +249,5 @@ export function useChats(tasks: TaskSnapshot[], events: TaskEvent[]) {
     return () => { disposed = true; stop?.(); };
   }, []);
 
-  return { chats, active, activeId: active?.id, setActiveId, createChat, removeChat, setFolder, renameChat, togglePin, send, allowAndRetry, busy, quotas, quotasAt, refreshQuotas, streams, fallbackDir };
+  return { chats, active, activeId: active?.id, setActiveId, createChat, removeChat, setFolder, renameChat, togglePin, toggleAuto, send, allowAndRetry, busy, quotas, quotasAt, refreshQuotas, streams, fallbackDir };
 }

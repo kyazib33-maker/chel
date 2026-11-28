@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { ActivityIndicator, FlatList, Keyboard, Platform, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ActivityIndicator, Alert, FlatList, Keyboard, Platform, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { brand, effortName, finished, parseChoices, useChel, type ProviderId, type Turn } from "../../src/lib/chel";
@@ -8,22 +8,36 @@ import { Chip, IconButton, Mark, Rich } from "../../src/components/ui";
 const picks: Array<ProviderId | "auto"> = ["auto", "claude_code", "codex", "antigravity"];
 type Row = { kind: "turn"; turn: Turn; last: boolean } | { kind: "pending"; prompt: string };
 
-/** Height of the on-screen keyboard (Android draws edge-to-edge, so the screen does not shrink by itself). */
-function useKeyboardHeight() {
-  const [height, setHeight] = useState(0);
-  useEffect(() => {
-    const show = Keyboard.addListener(Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow", (e) => setHeight(e.endCoordinates.height));
-    const hide = Keyboard.addListener(Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide", () => setHeight(0));
-    return () => { show.remove(); hide.remove(); };
+/**
+ * How much of the screen's bottom the keyboard really covers. Depending on the Android version the window
+ * either shrinks for the keyboard or does not, so instead of trusting the keyboard height we compare the
+ * keyboard's top edge with where this view actually ends on screen.
+ */
+function useKeyboardOverlap() {
+  const ref = useRef<View>(null);
+  const [overlap, setOverlap] = useState(0);
+  const keyboardTop = useRef<number | null>(null);
+  const measure = useCallback(() => {
+    const top = keyboardTop.current;
+    if (top == null) { setOverlap(0); return; }
+    ref.current?.measureInWindow((_x, y, _w, h) => setOverlap(Math.max(0, Math.round(y + h - top))));
   }, []);
-  return height;
+  useEffect(() => {
+    const show = Keyboard.addListener(Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow", (e) => {
+      keyboardTop.current = e.endCoordinates.screenY;
+      measure(); setTimeout(measure, 120); // the window may finish resizing a moment later
+    });
+    const hide = Keyboard.addListener(Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide", () => { keyboardTop.current = null; setOverlap(0); });
+    return () => { show.remove(); hide.remove(); };
+  }, [measure]);
+  return { ref, overlap, onLayout: measure };
 }
 
 export default function ChatScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const keyboard = useKeyboardHeight();
+  const { ref: rootRef, overlap: keyboard, onLayout: onRootLayout } = useKeyboardOverlap();
   const { state, command, status } = useChel();
   const chat = state.chats.find((c) => c.id === id);
   const [text, setText] = useState("");
@@ -89,7 +103,7 @@ export default function ChatScreen() {
     </View>;
   };
 
-  return <View className="flex-1 bg-canvas" style={{ paddingTop: insets.top, paddingBottom: keyboard }}>
+  return <View ref={rootRef} onLayout={onRootLayout} collapsable={false} className="flex-1 bg-canvas" style={{ paddingTop: insets.top, paddingBottom: keyboard }}>
     <View className="flex-row items-center gap-1 border-b border-line px-2 pb-2 pt-2">
       <IconButton label="‹" onPress={() => router.back()} />
       <Text numberOfLines={1} className="flex-1 text-[15px] font-medium text-white">{chat?.title ?? "Nova conversa"}</Text>
@@ -116,6 +130,10 @@ export default function ChatScreen() {
               <Text style={{ color: forced === p ? "#ffffff" : "#86868f", fontSize: 11 }}>{p === "auto" ? "Auto" : brand[p].name}</Text>
             </Pressable>)}
           </ScrollView>
+          <Pressable disabled={!chat} onPress={() => chat?.auto ? void command({ type: "toggle_auto", chat_id: id })
+              : Alert.alert("Ligar o modo automático?", "As IAs vão trabalhar sem pedir permissão e com acesso total ao PC: podem apagar ou alterar qualquer arquivo.", [{ text: "Cancelar", style: "cancel" }, { text: "Ligar", style: "destructive", onPress: () => void command({ type: "toggle_auto", chat_id: id }) }])} className={`ml-2 flex-row items-center gap-1 rounded-md px-2 py-1 ${chat?.auto ? "bg-amber-500/20" : ""}`}>
+            <Text style={{ color: chat?.auto ? "#fcd34d" : "#86868f", fontSize: 11 }}>⚡ Automático</Text>
+          </Pressable>
           <Pressable disabled={!text.trim() || status !== "online"} onPress={() => void send()} className={`ml-2 h-9 w-9 items-center justify-center rounded-lg ${text.trim() && status === "online" ? "bg-zinc-100" : "bg-zinc-700"}`}><Text style={{ color: "#18181b", fontSize: 16, fontWeight: "700" }}>↑</Text></Pressable>
         </View>
       </View>

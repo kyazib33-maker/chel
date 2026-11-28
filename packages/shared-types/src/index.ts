@@ -40,6 +40,7 @@ export interface AgentLaunchRequest {
   add_dirs?: string[];
   allowed_tools?: string[];
   system_note?: string | null;
+  auto_mode?: boolean;
 }
 
 export type TaskEventPayload =

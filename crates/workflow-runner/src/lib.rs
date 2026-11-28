@@ -1026,6 +1026,7 @@ async fn execute_node(
         add_dirs: Vec::new(),
         allowed_tools: Vec::new(),
         system_note: None,
+        auto_mode: false,
     };
     let spec = build_process_spec(request).map_err(|e| RunnerError::Node {
         node: node.id.clone(),

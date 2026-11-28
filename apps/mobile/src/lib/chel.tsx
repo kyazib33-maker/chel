@@ -4,7 +4,7 @@ import { forgetRemoteConnection, loadRemoteConnection, pairWithCode, pairWithHos
 
 export type ProviderId = "claude_code" | "codex" | "antigravity";
 export type Turn = { id: string; prompt: string; at: number; notes: string[]; error: string | null; provider: ProviderId | null; model: string | null; effort: string | null; answer: string; status: string | null; task_id: string | null; steps?: string[]; denials?: Array<{ tool: string; target: string; dir: string | null }>; retried?: boolean };
-export type Chat = { id: string; title: string; folder: string; pinned?: boolean; updatedAt: number; turns: Turn[] };
+export type Chat = { id: string; title: string; folder: string; pinned?: boolean; auto?: boolean; updatedAt: number; turns: Turn[] };
 export type Working = { chat_id: string; chat_title: string; provider: ProviderId | null; model: string | null; effort: string | null; since: number; task_id: string; status: string; subagents: Array<{ description: string; kind: string; done: boolean }> };
 export type QuotaWindow = { label: string; remaining_pct: number; resets: string | null };
 export type Quota = { provider: ProviderId; available: boolean; windows: QuotaWindow[]; error: string | null };

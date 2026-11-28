@@ -14,6 +14,7 @@ fn request(provider: ProviderId) -> AgentLaunchRequest {
         add_dirs: Vec::new(),
         allowed_tools: Vec::new(),
         system_note: None,
+        auto_mode: false,
     }
 }
 
@@ -65,11 +66,17 @@ fn antigravity_adapter_is_isolated_from_other_provider_flags() {
         .args
         .windows(2)
         .any(|pair| pair[0] == "--output-format" && pair[1] == "stream-json"));
+    // The model id already carries the effort; agy rejects --effort with Claude models.
+    assert!(!spec.args.iter().any(|arg| arg == "--effort"));
+    assert!(!spec.args.iter().any(|arg| arg == "--json"));
+
+    let mut no_model = request(ProviderId::Antigravity);
+    no_model.model = None;
+    let spec = build_process_spec(no_model).unwrap();
     assert!(spec
         .args
         .windows(2)
         .any(|pair| pair[0] == "--effort" && pair[1] == "high"));
-    assert!(!spec.args.iter().any(|arg| arg == "--json"));
 }
 
 #[test]
@@ -93,4 +100,20 @@ fn adapter_rejects_an_empty_prompt() {
         build_process_spec(input),
         Err(AdapterError::EmptyPrompt)
     ));
+}
+
+#[test]
+fn auto_mode_adds_each_providers_full_access_flag_and_off_adds_none() {
+    let flag = |provider: ProviderId, auto: bool| {
+        let mut r = request(provider);
+        r.auto_mode = auto;
+        build_process_spec(r).unwrap().args.join(" ")
+    };
+    assert!(flag(ProviderId::ClaudeCode, true).contains("--permission-mode bypassPermissions"));
+    assert!(flag(ProviderId::Codex, true).contains("--sandbox danger-full-access"));
+    assert!(flag(ProviderId::Antigravity, true).contains("--dangerously-skip-permissions"));
+    for p in [ProviderId::ClaudeCode, ProviderId::Codex, ProviderId::Antigravity] {
+        let off = flag(p, false);
+        assert!(!off.contains("bypassPermissions") && !off.contains("danger-full-access") && !off.contains("skip-permissions"));
+    }
 }

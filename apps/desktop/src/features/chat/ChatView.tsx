@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, FolderOpen, Square, Wand2 } from "lucide-react";
+import { ArrowUp, FolderOpen, Square, Wand2, Zap } from "lucide-react";
 import { brand, effortName, ProviderMark } from "../../lib/providers";
 import { cancelTask, desktopBridgeAvailable, type ProviderId, type TaskSnapshot } from "../../lib/tauri";
 import { finished, parseChoices, prettyModel, splitAnswer, type Chat } from "./engine";
@@ -36,6 +36,10 @@ export default function ChatView({ hub, tasks }: { hub: Hub; tasks: TaskSnapshot
   return <div className="flex h-screen min-w-0 flex-1 flex-col">
     <header className="flex items-center gap-3 border-b border-line/70 py-3 pl-6 pr-14">
       <h1 className="min-w-0 flex-1 truncate text-sm font-medium text-zinc-200">{chat.title}</h1>
+      <button onClick={() => { if (chat.auto || window.confirm("Ligar o modo automático?\n\nAs IAs vão trabalhar sem pedir permissão e com acesso total ao PC: podem apagar ou alterar qualquer arquivo.")) hub.toggleAuto(chat.id); }} className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs transition ${chat.auto ? "bg-amber-500/15 text-amber-300" : "text-muted hover:bg-raised"}`}
+        title={chat.auto ? "Modo automático ligado: as IAs trabalham sem pedir permissão, com acesso total ao PC" : "Modo automático desligado: ligar dá às IAs acesso total ao PC, sem pedir permissão"}>
+        <Zap size={13} />Automático
+      </button>
       <label className="group flex w-56 shrink-0 items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-muted transition hover:bg-raised focus-within:bg-raised" title="Pasta onde a IA trabalha">
         <FolderOpen size={13} className="shrink-0" />
         <input value={chat.folder} onChange={(e) => hub.setFolder(chat.id, e.target.value)} placeholder={hub.fallbackDir ? "Documentos\\Chel (padrão)" : "Pasta (opcional)"} className="min-w-0 flex-1 bg-transparent text-zinc-300 outline-none placeholder:text-muted" />

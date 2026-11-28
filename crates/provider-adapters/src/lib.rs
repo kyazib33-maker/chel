@@ -24,9 +24,12 @@ pub fn build_process_spec(request: AgentLaunchRequest) -> Result<ProcessSpec, Ad
     let mut request = request;
     if request.provider != ProviderId::ClaudeCode {
         if let Some(note) = request.system_note.take() {
-            request.prompt = format!("[Contexto do Chel: {note}]
-
-{}", request.prompt);
+            // The user's message comes first; the app's rules follow, marked as background.
+            // With the note first, Codex answered the note ("Entendido…") and ignored the question.
+            request.prompt = format!(
+                "{}\n\n---\n(Regras do app Chel, só para seguir; não responda a isto, responda à mensagem acima.)\n{note}",
+                request.prompt
+            );
         }
     }
     let mut args = Vec::new();
@@ -50,6 +53,9 @@ pub fn build_process_spec(request: AgentLaunchRequest) -> Result<ProcessSpec, Ad
                 args.push("--allowedTools".into());
                 args.extend(request.allowed_tools.iter().cloned());
             }
+            if request.auto_mode {
+                args.extend(["--permission-mode".into(), "bypassPermissions".into()]);
+            }
             if let Some(note) = request.system_note.as_ref() {
                 args.extend(["--append-system-prompt".into(), note.clone()]);
             }
@@ -64,6 +70,9 @@ pub fn build_process_spec(request: AgentLaunchRequest) -> Result<ProcessSpec, Ad
         }
         ProviderId::Codex => {
             args.extend(["exec".into(), "--json".into(), "--skip-git-repo-check".into()]);
+            if request.auto_mode {
+                args.extend(["--sandbox".into(), "danger-full-access".into()]);
+            }
             if let Some(model) = request.model.as_ref() {
                 args.extend(["--model".into(), model.clone()]);
             }
@@ -87,13 +96,18 @@ pub fn build_process_spec(request: AgentLaunchRequest) -> Result<ProcessSpec, Ad
                 "--output-format".into(),
                 "stream-json".into(),
             ]);
+            if request.auto_mode {
+                args.push("--dangerously-skip-permissions".into());
+            }
             if let Some(id) = request.resume_id.as_ref() {
                 args.extend(["--conversation".into(), id.clone()]);
             }
             if let Some(model) = request.model.as_ref() {
                 args.extend(["--model".into(), model.clone()]);
             }
-            if let Some(effort) = request.effort.as_ref() {
+            // agy model ids already carry the effort ("gemini-3.8-flash-low"), and Claude models
+            // reject --effort outright; pass it only when no model is chosen.
+            if let (None, Some(effort)) = (request.model.as_ref(), request.effort.as_ref()) {
                 validate_effort(request.provider, effort)?;
                 args.extend(["--effort".into(), effort.to_ascii_lowercase()]);
             }

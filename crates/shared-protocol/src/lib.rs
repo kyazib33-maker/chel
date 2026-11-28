@@ -70,6 +70,9 @@ pub struct AgentLaunchRequest {
     /// Extra instructions about the Chel environment.
     #[serde(default)]
     pub system_note: Option<String>,
+    /// Auto mode: the AI works on its own, with no permission prompts and full access to the PC.
+    #[serde(default)]
+    pub auto_mode: bool,
 }
 
 #[derive(Debug, Clone)]
