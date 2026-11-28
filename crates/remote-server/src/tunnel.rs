@@ -195,10 +195,15 @@ async fn publish(http: &reqwest::Client, board: &Board, url: &str) {
 }
 
 /// Downloads cloudflared once into Chel's data folder, keeping it only if Cloudflare signed it.
+/// Where downloaded tools live: `CHEL_TOOLS_DIR` when set (e.g. a bigger disk), else Chel's data folder.
+fn tools_dir(data_dir: &Path) -> PathBuf {
+    std::env::var_os("CHEL_TOOLS_DIR").map(PathBuf::from).unwrap_or_else(|| data_dir.join("bin"))
+}
+
 async fn ensure_cloudflared(http: &reqwest::Client, data_dir: &Path) -> Result<PathBuf, String> {
-    let exe = data_dir.join("bin").join("cloudflared.exe");
+    let bin = tools_dir(data_dir);
+    let exe = bin.join("cloudflared.exe");
     if exe.exists() { return Ok(exe); }
-    let bin = data_dir.join("bin");
     std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
     let tmp = bin.join("cloudflared.download");
     let bytes = http
