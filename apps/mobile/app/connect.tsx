@@ -37,7 +37,7 @@ export default function Connect() {
         <Pressable onPress={() => Alert.alert("Desconectar?", "Você vai precisar de um código novo para voltar.", [{ text: "Cancelar", style: "cancel" }, { text: "Desconectar", style: "destructive", onPress: () => void disconnect() }])} className="mt-3 self-start rounded-lg border border-rose-500/30 px-3 py-2"><Text className="text-[13px] text-rose-300">Desconectar este celular</Text></Pressable>
       </View>}
 
-      <Text className="text-[13px] leading-5 text-muted">No Chel do computador, abra <Text className="text-zinc-200">Usar no celular</Text> → <Text className="text-zinc-200">Ligar e gerar código</Text>, e digite o código aqui.</Text>
+      <Text className="text-[13px] leading-5 text-muted">No Chel do computador, abra <Text className="text-zinc-200">Usar no celular</Text> → <Text className="text-zinc-200">Ligar e gerar código</Text>, e leia o <Text className="text-zinc-200">QR Code</Text> com a câmera (botão mais abaixo). O código digitado só funciona se o PC e o celular usarem o Tailscale.</Text>
       <TextInput value={code} onChangeText={(v) => setCode(formatShortCode(v))} autoCapitalize="characters" autoCorrect={false} placeholder="CHEL-XXXX-XXXX-XXXX-XXXX" placeholderTextColor="#52525b"
         className="mt-4 rounded-xl border border-line bg-panel px-4 py-4 text-center text-[19px] tracking-wider text-white" style={{ fontFamily: "monospace" }} />
       <Text className="mb-1.5 mt-4 text-[12px] text-muted">Nome deste celular</Text>
@@ -51,7 +51,7 @@ export default function Connect() {
       {!scanning ? <Pressable onPress={async () => { if (!permission?.granted) { const r = await requestPermission(); if (!r.granted) { if (!r.canAskAgain) void Linking.openSettings(); return; } } setScanning(true); }} className="items-center rounded-xl border border-line py-3.5"><Text className="text-[14px] text-zinc-200">Ler o QR Code com a câmera</Text></Pressable>
         : <View className="overflow-hidden rounded-xl border border-line"><CameraView style={{ height: 280, width: "100%" }} facing="back" barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
           onBarcodeScanned={({ data }) => { if (lock.current) return; lock.current = true; setScanning(false); void run(() => connectWithQr(data, name.trim() || "Android")); }} /></View>}
-      <Text className="mt-6 text-[11px] leading-5 text-muted">A conexão é sempre pelo Tailscale: instale o app Tailscale no celular e entre na mesma conta do PC. Funciona em casa ou fora. O código vale 3 minutos e serve uma vez.</Text>
+      <Text className="mt-6 text-[11px] leading-5 text-muted">A conexão vai pela internet, cifrada (HTTPS), em casa ou fora, sem instalar nada a mais. Se o endereço do PC mudar, o Chel encontra o novo sozinho. O QR vale 3 minutos e serve uma vez.</Text>
     </ScrollView>
   </KeyboardAvoidingView>;
 }

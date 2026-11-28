@@ -127,6 +127,9 @@ export interface RemoteServerInfo {
   lan_enabled: boolean;
   endpoints: string[];
   security_notice: string;
+  /** Public HTTPS address of the phone tunnel, once it is up. */
+  tunnel_url?: string | null;
+  tunnel_error?: string | null;
 }
 
 export interface PairingInfo {

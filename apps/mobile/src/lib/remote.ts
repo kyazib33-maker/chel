@@ -1,12 +1,17 @@
 import * as SecureStore from "expo-secure-store";
+import { xchacha20poly1305 } from "@noble/ciphers/chacha";
 
 const CONNECTION_KEY = "chel.remote-connection.v1";
+
+/** Where the PC posts its current tunnel address, encrypted (see crates/remote-server/src/tunnel.rs). */
+export interface Board { topic: string; key: string }
 
 export interface HostPairingPayload {
   version: number;
   endpoints: string[];
   pairing_code: string;
   expires_at: string;
+  board?: Board | null;
 }
 
 export interface RemoteConnection {
@@ -14,9 +19,10 @@ export interface RemoteConnection {
   device_id: string;
   device_token: string;
   paired_at: string;
+  board?: Board;
 }
 
-/** Only accept private/LAN or Tailscale addresses emitted by our Host QR. */
+/** Only accept the PC's Cloudflare tunnel (HTTPS) or a Tailscale address. */
 function validateHostEndpoint(value: string): string {
   let url: URL;
   try { url = new URL(value); }
@@ -30,10 +36,11 @@ function validateHostEndpoint(value: string): string {
   const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   const octets = host.split(".").map((part) => /^\d{1,3}$/.test(part) ? Number(part) : NaN);
   const isIpv4 = octets.length === 4 && octets.every((part) => Number.isInteger(part) && part >= 0 && part <= 255);
-  // Chel only talks to the computer through Tailscale (100.64.0.0/10).
-  const isTailscale = isIpv4 && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
-  if (!isTailscale) {
-    throw new Error("Esse código não é de um endereço Tailscale. Ligue o Tailscale no PC e no celular e gere um código novo.");
+  // Cloudflare quick tunnel (encrypted HTTPS) or Tailscale (100.64.0.0/10).
+  const isTunnel = url.protocol === "https:" && /^[a-z0-9-]+\.trycloudflare\.com$/.test(host);
+  const isTailscale = url.protocol === "http:" && isIpv4 && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
+  if (!isTunnel && !isTailscale) {
+    throw new Error("Esse código não aponta para o seu PC. Gere um código novo no Chel do computador.");
   }
   return url.origin;
 }
@@ -43,7 +50,7 @@ export async function pairWithHost(
   deviceName: string,
 ): Promise<RemoteConnection> {
   const pairing = JSON.parse(scannedPayload) as HostPairingPayload;
-  if (pairing.version !== 1 || !Array.isArray(pairing.endpoints) || pairing.endpoints.length === 0 || !pairing.pairing_code) {
+  if (![1, 2].includes(pairing.version) || !Array.isArray(pairing.endpoints) || pairing.endpoints.length === 0 || !pairing.pairing_code) {
     throw new Error("QR de pareamento inválido ou incompatível.");
   }
   const expiresAt = Date.parse(pairing.expires_at);
@@ -56,7 +63,7 @@ export async function pairWithHost(
   const failures: string[] = [];
   for (const endpoint of endpoints) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5_000);
+    const timeout = setTimeout(() => controller.abort(), 15_000);
     try {
       const response = await fetch(`${endpoint}/api/v1/pair`, {
         method: "POST",
@@ -71,6 +78,7 @@ export async function pairWithHost(
         device_id: body.device_id,
         device_token: body.device_token,
         paired_at: new Date().toISOString(),
+        board: validBoard(pairing.board) ?? undefined,
       };
       await SecureStore.setItemAsync(CONNECTION_KEY, JSON.stringify(connection));
       return connection;
@@ -102,9 +110,78 @@ export async function forgetRemoteConnection(): Promise<void> {
   await SecureStore.deleteItemAsync(CONNECTION_KEY);
 }
 
+function validBoard(board: Board | null | undefined): Board | null {
+  if (!board || !/^chel-[0-9a-f]{32}$/.test(board.topic) || base64ToBytes(board.key).length !== 32) return null;
+  return { topic: board.topic, key: board.key };
+}
+
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function base64ToBytes(text: string): Uint8Array {
+  const clean = (text ?? "").replace(/[^A-Za-z0-9+/]/g, "");
+  const out: number[] = []; let bits = 0; let value = 0;
+  for (const ch of clean) {
+    value = (value << 6) | B64.indexOf(ch); bits += 6;
+    if (bits >= 8) { bits -= 8; out.push((value >> bits) & 0xff); }
+  }
+  return Uint8Array.from(out);
+}
+
+/** Decrypts a board message: base64(24-byte nonce || XChaCha20-Poly1305 ciphertext) → the tunnel URL. */
+export function openBoardMessage(message: string, key: string): string | null {
+  try {
+    const raw = base64ToBytes(message);
+    if (raw.length < 40) return null;
+    const plain = xchacha20poly1305(base64ToBytes(key), raw.slice(0, 24)).decrypt(raw.slice(24));
+    const json = JSON.parse(String.fromCharCode(...plain)) as { url?: string };
+    return json.url ? validateHostEndpoint(json.url) : null;
+  } catch { return null; }
+}
+
+/** Reads the PC's latest address from the board; saves and returns it when it changed. */
+async function refreshEndpoint(connection: RemoteConnection): Promise<RemoteConnection | null> {
+  if (!connection.board) return null;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const response = await fetch(`https://ntfy.sh/${connection.board.topic}/json?poll=1&since=12h`, { signal: controller.signal });
+    if (!response.ok) return null;
+    const lines = (await response.text()).split("\n").filter(Boolean);
+    for (const line of lines.reverse()) {
+      const event = JSON.parse(line) as { event?: string; message?: string };
+      if (event.event !== "message" || !event.message) continue;
+      const url = openBoardMessage(event.message, connection.board.key);
+      if (!url) continue;
+      if (url === connection.endpoint) return null;
+      const updated = { ...connection, endpoint: url };
+      await SecureStore.setItemAsync(CONNECTION_KEY, JSON.stringify(updated));
+      return updated;
+    }
+    return null;
+  } catch { return null; } finally { clearTimeout(timeout); }
+}
+
+/** Cloudflare answers 502/530 when the PC's old tunnel is gone. */
+const TUNNEL_GONE = [502, 503, 504, 530];
+
 export async function remoteFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const connection = await loadRemoteConnection();
   if (!connection) throw new Error("Nenhum computador pareado.");
+  try {
+    return await fetchFrom<T>(connection, path, init);
+  } catch (error) {
+    // The PC may have a new tunnel address: look it up on the board and try once more.
+    const gone = error instanceof RemoteHttpError ? TUNNEL_GONE.includes(error.status) : !init.signal?.aborted;
+    const updated = gone ? await refreshEndpoint(connection) : null;
+    if (!updated) throw error instanceof RemoteHttpError ? new Error(error.message) : error;
+    return fetchFrom<T>(updated, path, init);
+  }
+}
+
+class RemoteHttpError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
+
+async function fetchFrom<T>(connection: RemoteConnection, path: string, init: RequestInit): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("Authorization", `Bearer ${connection.device_token}`);
   const controller = new AbortController();
@@ -122,7 +199,7 @@ export async function remoteFetch<T>(path: string, init: RequestInit = {}): Prom
   }
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    throw new Error(body?.error?.message ?? `Falha HTTP ${response.status}`);
+    throw new RemoteHttpError(body?.error?.message ?? `Falha HTTP ${response.status}`, response.status);
   }
   const text = await response.text();
   return (text ? JSON.parse(text) : undefined) as T;

@@ -62,7 +62,7 @@ export default function RemotePanel() {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
           <div className={`flex h-10 w-10 items-center justify-center rounded-xl ${on ? "bg-emerald-400/15 text-emerald-300" : "bg-raised text-muted"}`}><Smartphone size={19} /></div>
-          <div><p className="text-sm font-semibold">{on ? "Acesso pelo celular ligado" : "Acesso pelo celular desligado"}</p><p className="text-xs text-muted">{on ? "Celulares conectados pelo Tailscale usam suas conversas." : "Precisa do Tailscale ligado neste PC."}</p></div>
+          <div><p className="text-sm font-semibold">{on ? "Acesso pelo celular ligado" : "Acesso pelo celular desligado"}</p><p className="text-xs text-muted">{on ? server?.tunnel_url ? "O celular conecta pela internet, cifrado. Não precisa do Tailscale." : server?.tunnel_error ? `Túnel com problema: ${server.tunnel_error}` : "Abrindo o túnel cifrado…" : "Funciona em casa ou fora, sem instalar nada no celular."}</p></div>
         </div>
         {on ? <button disabled={busy} onClick={() => void turnOff()} className="flex items-center gap-2 rounded-lg border border-line px-3.5 py-2 text-xs text-zinc-300 transition hover:bg-raised disabled:opacity-50"><Power size={13} />Desligar</button>
           : <button disabled={busy || !desktopBridgeAvailable} onClick={() => void turnOn()} className="flex items-center gap-2 rounded-lg bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-900 transition hover:bg-white disabled:opacity-50"><Power size={13} />{busy ? "Ligando…" : "Ligar e gerar código"}</button>}
@@ -74,7 +74,7 @@ export default function RemotePanel() {
           <button disabled={busy} onClick={() => void newCode()} className="mt-3 inline-flex items-center gap-2 rounded-lg bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-900 hover:bg-white disabled:opacity-50"><RefreshCw size={13} />Gerar código</button>
         </div> : <div className="grid items-center gap-8 md:grid-cols-[1fr_auto]">
           <div>
-            <p className="text-xs text-muted">No app Chel do celular, toque em <b className="text-zinc-300">Conectar</b> e digite:</p>
+            <p className="text-xs text-muted">No app Chel do celular, toque em <b className="text-zinc-300">Conectar</b> e leia o QR ao lado.{(pairing.short_codes ?? []).length > 0 && " Com o Tailscale, também dá para digitar:"}</p>
             <div className="mt-4 space-y-3">
               {(pairing.short_codes ?? []).map((c) => <div key={c.code}>
                 <p className="mb-1.5 text-[11px] text-muted">{c.label}</p>
@@ -83,13 +83,12 @@ export default function RemotePanel() {
                   {copied === c.code ? <Check size={15} className="text-emerald-400" /> : <Copy size={15} className="text-muted group-hover:text-zinc-300" />}
                 </button>
               </div>)}
-              {(pairing.short_codes ?? []).length === 0 && <p className="text-sm text-amber-300">Não encontrei o endereço Tailscale deste PC. Confira se o Tailscale está ligado.</p>}
             </div>
             <p className="mt-4 text-[11px] text-muted">Vale por mais {Math.floor(secondsLeft / 60)}:{String(secondsLeft % 60).padStart(2, "0")} · só serve uma vez · 5 erros invalidam o código.</p>
           </div>
           <div className="text-center"><div className="rounded-2xl bg-white p-2.5"><QRCodeSVG value={pairing.qr_payload} size={150} level="M" /></div><p className="mt-2 text-[11px] text-muted">ou leia o QR</p></div>
         </div>}
-        <p className="mt-6 rounded-xl bg-raised/60 px-4 py-3 text-[11px] leading-relaxed text-muted">A conexão é <b className="text-zinc-300">sempre pelo Tailscale</b>, cifrada, em casa ou fora. No celular, instale o app Tailscale e entre na mesma conta deste PC.</p>
+        <p className="mt-6 rounded-xl bg-raised/60 px-4 py-3 text-[11px] leading-relaxed text-muted">A conexão vai por um <b className="text-zinc-300">túnel HTTPS da Cloudflare</b>, cifrado, em casa ou fora. O endereço muda quando o Chel reabre; ele vai cifrado para o celular pelo ntfy.sh, e só o seu celular consegue ler. Todo acesso exige a chave do aparelho.</p>
       </div>}
     </section>
 

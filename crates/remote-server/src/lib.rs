@@ -1,3 +1,5 @@
+pub mod tunnel;
+
 use antigravity_adapter::{
     build_process_spec as build_antigravity_spec, default_cache_path, read_workspace_conversation,
     AntigravityRequest,
@@ -74,6 +76,12 @@ pub struct RemoteServerInfo {
     pub lan_enabled: bool,
     pub endpoints: Vec<String>,
     pub security_notice: String,
+    /// Public HTTPS address of the Cloudflare tunnel, once it is up.
+    #[serde(default)]
+    pub tunnel_url: Option<String>,
+    /// Why the tunnel is not up (download or start failure), if known.
+    #[serde(default)]
+    pub tunnel_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -265,6 +273,8 @@ impl RemoteServerController {
                 port: DEFAULT_PORT,
                 lan_enabled: false,
                 endpoints: Vec::new(),
+                tunnel_url: None,
+                tunnel_error: None,
                 security_notice:
                     "Servidor desligado. O servidor inicia apenas após ação explícita.".into(),
             })
@@ -291,6 +301,8 @@ impl RemoteServerController {
 
 struct RemoteServer {
     info: RemoteServerInfo,
+    tunnel: Option<tunnel::Tunnel>,
+    board: Option<tunnel::Board>,
     state: Arc<AppState>,
     shutdown: CancellationToken,
     server_task: JoinHandle<()>,
@@ -322,16 +334,13 @@ impl RemoteServer {
             .parent()
             .unwrap_or_else(|| FsPath::new("."))
             .join("workflow-checkpoints");
+        let data_dir = db_path.parent().map(FsPath::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
         let devices = DeviceStore::open(db_path)?;
         let mut process_events = processes.subscribe();
-        // Phones may only reach Chel through Tailscale: never listen on the Wi-Fi/LAN address.
-        let bind_ip = if config.enable_lan {
-            tailscale_address().await.ok_or_else(|| RemoteServerError::Bind(
-                "O Tailscale não está ligado neste computador. Instale o Tailscale (tailscale.com/download), entre na sua conta e tente de novo.".into(),
-            ))?
-        } else {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        };
+        // Phones reach Chel through the Cloudflare tunnel (HTTPS), or through Tailscale when it
+        // is on. Never listen on the Wi-Fi/LAN address: that traffic would not be encrypted.
+        let tailscale = if config.enable_lan { tailscale_address().await } else { None };
+        let bind_ip = tailscale.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let bind_addr = SocketAddr::new(bind_ip, config.port);
         let listener = TcpListener::bind(bind_addr)
             .await
@@ -340,13 +349,21 @@ impl RemoteServer {
             .local_addr()
             .map_err(|error| RemoteServerError::Bind(error.to_string()))?;
         let endpoints = vec![format!("http://{}:{}", actual_addr.ip(), actual_addr.port())];
+        let board = if config.enable_lan {
+            tunnel::Board::load_or_create(&data_dir).map_err(|e| RemoteServerError::Database(e.to_string())).ok()
+        } else {
+            None
+        };
+        let tunnel = board.clone().map(|board| tunnel::Tunnel::start(actual_addr, data_dir.clone(), board));
         let info = RemoteServerInfo {
             running: true,
             port: actual_addr.port(),
             lan_enabled: config.enable_lan,
             endpoints,
+            tunnel_url: None,
+            tunnel_error: None,
             security_notice: if config.enable_lan {
-                "Acesso remoto somente pelo Tailscale: o Chel escuta apenas no endereço Tailscale deste computador, e o tráfego viaja cifrado pela rede do Tailscale.".into()
+                "O celular conecta por um túnel HTTPS da Cloudflare (cifrado), em casa ou fora; o endereço vai cifrado para o celular. Todo acesso exige a chave do aparelho.".into()
             } else {
                 "Servidor restrito a localhost; dispositivos móveis não conseguem acessá-lo até habilitar LAN/Tailscale.".into()
             },
@@ -440,6 +457,8 @@ impl RemoteServer {
         );
         Ok(Self {
             info,
+            tunnel,
+            board,
             state,
             shutdown,
             server_task,
@@ -448,7 +467,12 @@ impl RemoteServer {
     }
 
     fn info(&self) -> RemoteServerInfo {
-        self.info.clone()
+        let mut info = self.info.clone();
+        if let Some(t) = self.tunnel.as_ref() {
+            info.tunnel_url = t.url.try_read().ok().and_then(|u| u.clone());
+            info.tunnel_error = t.error.try_read().ok().and_then(|e| e.clone());
+        }
+        info
     }
 
     async fn create_pairing(&self) -> Result<PairingInfo, RemoteServerError> {
@@ -471,17 +495,32 @@ impl RemoteServer {
             let label = "Tailscale";
             Some(ShortCode { label: label.into(), endpoint: endpoint.clone(), code: short_pairing_code(ip, port.parse().ok()?, secret) })
         }).collect();
+        // The tunnel address goes first; Tailscale (when on) stays as a second way in.
+        let mut endpoints: Vec<String> = Vec::new();
+        if let Some(t) = self.tunnel.as_ref() {
+            match t.wait_url(std::time::Duration::from_secs(30)).await {
+                Some(url) => endpoints.push(url),
+                None => {
+                    let why = t.error.read().await.clone().unwrap_or_else(|| "sem resposta da Cloudflare".into());
+                    if short_codes.is_empty() {
+                        return Err(RemoteServerError::Bind(format!("O túnel para o celular ainda não ficou pronto ({why}). Confira a internet e tente de novo.")));
+                    }
+                }
+            }
+        }
+        endpoints.extend(short_codes.iter().map(|c| c.endpoint.clone()));
         let payload = serde_json::json!({
-            "version": 1,
-            "endpoints": self.info.endpoints,
+            "version": 2,
+            "endpoints": endpoints,
             "pairing_code": code,
             "expires_at": expires_at,
+            "board": self.board.as_ref().map(|b| serde_json::json!({ "topic": b.topic, "key": b.key })),
         });
         let qr_payload = serde_json::to_string(&payload)
             .map_err(|error| RemoteServerError::Database(error.to_string()))?;
         Ok(PairingInfo {
-            version: 1,
-            endpoints: self.info.endpoints.clone(),
+            version: 2,
+            endpoints,
             pairing_code: code,
             expires_at,
             qr_payload,
@@ -490,6 +529,7 @@ impl RemoteServer {
     }
 
     async fn stop(self) {
+        if let Some(t) = self.tunnel.as_ref() { t.stop(); }
         self.shutdown.cancel();
         self.forwarder_task.abort();
         let _ = timeout(Duration::from_secs(3), self.server_task).await;
@@ -2055,27 +2095,52 @@ mod tailscale_only_tests {
         assert!(!is_tailscale_ip(&"100.128.0.1".parse().unwrap()));
         assert!(!is_tailscale_ip(&"10.0.0.5".parse().unwrap()));
     }
+    /// Real network: turns phone access on, pairs through the public tunnel address from the
+    /// QR, then reads the chats with the device token, as the phone does. Run with --ignored.
     #[tokio::test]
-    async fn phone_access_never_uses_the_wifi_address() {
-        // On a machine without Tailscale, turning on phone access must fail instead of falling back to Wi-Fi.
-        match tailscale_address().await {
-            Some(ip) => assert!(is_tailscale_ip(&ip)),
-            None => {
-                let processes = ProcessManager::new(Default::default());
-                let temp = std::env::temp_dir().join(format!("chel-ts-{}.sqlite3", Uuid::new_v4()));
-                let result = RemoteServer::start(
-                    RemoteServerConfig { enable_lan: true, port: 0, allowed_root: std::env::temp_dir() },
-                    processes.clone(), UsageMonitor::default(), WorkflowStore::new(temp.with_extension("workflows")),
-                    WorkflowRunner::new(processes.clone(), workspace_manager::WorkspaceManager::new(temp.with_extension("worktrees"))),
-                    WorkflowRunStore::new(temp.with_extension("runs.json")),
-                    CodexApprovalBridge::new(CodexAppServerManager::default(), permission_engine::PermissionEngine::default()),
-                    ClaudeApprovalBridge::new(claude_code_adapter::ClaudeCodeManager::default(), permission_engine::PermissionEngine::default()),
-                    ClaudeCodeManager::default(), CodexAppServerManager::default(),
-                    SessionRegistry::open(temp.with_extension("sessions.json")).await.unwrap(),
-                    temp.clone(), ChatBridge::new(),
-                ).await;
-                assert!(matches!(result, Err(RemoteServerError::Bind(ref m)) if m.contains("Tailscale")));
+    #[ignore = "uses the internet (Cloudflare and ntfy.sh)"]
+    async fn phone_pairs_and_reads_chats_through_the_tunnel() {
+        let processes = ProcessManager::new(Default::default());
+        let dir = std::env::var_os("CHEL_TEST_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("chel-e2e");
+        std::fs::create_dir_all(&dir).unwrap();
+        let temp = dir.join(format!("devices-{}.sqlite3", Uuid::new_v4()));
+        let chat = ChatBridge::new();
+        let server = RemoteServer::start(
+            RemoteServerConfig { enable_lan: true, port: 0, allowed_root: std::env::temp_dir() },
+            processes.clone(), UsageMonitor::default(), WorkflowStore::new(temp.with_extension("workflows")),
+            WorkflowRunner::new(processes.clone(), workspace_manager::WorkspaceManager::new(temp.with_extension("worktrees"))),
+            WorkflowRunStore::new(temp.with_extension("runs.json")),
+            CodexApprovalBridge::new(CodexAppServerManager::default(), permission_engine::PermissionEngine::default()),
+            ClaudeApprovalBridge::new(claude_code_adapter::ClaudeCodeManager::default(), permission_engine::PermissionEngine::default()),
+            ClaudeCodeManager::default(), CodexAppServerManager::default(),
+            SessionRegistry::open(temp.with_extension("sessions.json")).await.unwrap(),
+            temp.clone(), chat.clone(),
+        ).await.unwrap();
+        // Never on the Wi-Fi address: only loopback (for the tunnel) or Tailscale.
+        let bound: IpAddr = server.info.endpoints[0].trim_start_matches("http://").rsplit_once(':').unwrap().0.parse().unwrap();
+        assert!(bound.is_loopback() || is_tailscale_ip(&bound), "bound to {bound}");
+
+        let pairing = server.create_pairing().await.unwrap();
+        let qr: serde_json::Value = serde_json::from_str(&pairing.qr_payload).unwrap();
+        assert_eq!(qr["version"], 2);
+        assert!(qr["board"]["topic"].as_str().unwrap().starts_with("chel-"));
+        let url = qr["endpoints"][0].as_str().unwrap().to_string();
+        assert!(url.starts_with("https://") && url.ends_with(".trycloudflare.com"), "{url}");
+
+        let http = reqwest::Client::new();
+        let mut paired = serde_json::Value::Null;
+        for _ in 0..30 {
+            if let Ok(r) = http.post(format!("{url}/api/v1/pair")).json(&serde_json::json!({"pairing_code": qr["pairing_code"], "device_name": "Teste"})).send().await {
+                if r.status().is_success() { paired = r.json().await.unwrap(); break; }
             }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
+        let token = paired["device_token"].as_str().expect("paired through the tunnel").to_string();
+        chat.publish(serde_json::json!({"chats": [{"id": "c1", "title": "Pelo túnel"}]}));
+        let anon = http.get(format!("{url}/api/v1/chat/state")).send().await.unwrap();
+        assert_eq!(anon.status().as_u16(), 401, "the tunnel does not open anything without the token");
+        let state: serde_json::Value = http.get(format!("{url}/api/v1/chat/state")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+        assert_eq!(state["chats"][0]["title"], "Pelo túnel");
+        server.stop().await;
     }
 }
