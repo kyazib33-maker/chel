@@ -558,6 +558,22 @@ async fn verify_audit_journal(audit: State<'_, AuditJournal>) -> Result<bool, St
     audit.verify().await.map_err(|e| e.to_string())
 }
 
+/// Which of these programs are on PATH (used to offer only installed ACP agents).
+#[tauri::command]
+async fn installed_programs(names: Vec<String>) -> Vec<String> {
+    let mut found = Vec::new();
+    for name in names {
+        let mut cmd = tokio::process::Command::new(if cfg!(windows) { "where" } else { "which" });
+        cmd.arg(&name).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        if cmd.status().await.map(|s| s.success()).unwrap_or(false) {
+            found.push(name);
+        }
+    }
+    found
+}
+
 #[tauri::command]
 async fn start_agent_task(
     manager: State<'_, ProcessManager>,
@@ -1253,6 +1269,15 @@ async fn get_usage_snapshot(
 }
 
 pub fn run() {
+    // `chel-desktop.exe --acp-bridge <json>`: run one ACP agent turn and exit (see crates/acp-bridge).
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("--acp-bridge") {
+        let code = match argv.get(2).and_then(|raw| serde_json::from_str::<acp_bridge::Config>(raw).ok()) {
+            Some(config) => tokio::runtime::Runtime::new().map(|rt| rt.block_on(acp_bridge::run(config))).unwrap_or(1),
+            None => 2,
+        };
+        std::process::exit(code);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -1432,7 +1457,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
-            start_agent_task, cancel_task, list_tasks,
+            start_agent_task, installed_programs, cancel_task, list_tasks,
             skills::list_skills, skills::import_skills, skills::default_workspace, quota::read_quotas, quota::model_catalog, publish_chat_state,
             remember_project_memory, search_project_memory, list_project_memory, delete_project_memory,
             list_model_pricing, configure_model_pricing, estimate_model_cost, compile_and_save_delegation_workflow, verify_audit_journal,

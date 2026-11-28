@@ -10,7 +10,7 @@ const columns: Array<{ id: string; title: string; statuses: TaskStatus[]; accent
   { id: "error", title: "Erro / Cota", statuses: ["failed", "quota_exceeded"], accent: "text-rose-200" },
 ];
 
-const providerLabel = { claude_code: "Claude Code", codex: "Codex CLI", antigravity: "Antigravity" };
+const providerLabel = { claude_code: "Claude Code", codex: "Codex CLI", antigravity: "Antigravity", acp: "Agente ACP" };
 const statusLabel: Record<TaskStatus, string> = {
   queued: "Na fila", starting: "Iniciando", running: "Executando", cancelling: "Interrompendo",
   awaiting_approval: "Esperando seu OK", succeeded: "Concluído", failed: "Erro", quota_exceeded: "Cota atingida", cancelled: "Cancelado",

@@ -125,7 +125,7 @@ pub fn recommend(request: &RouteRequest) -> RouteRecommendation {
         (QualityTarget::Maximum, _) => match provider {
             ProviderId::Codex => "xhigh",
             ProviderId::ClaudeCode => "max",
-            ProviderId::Antigravity => "high",
+            ProviderId::Antigravity | ProviderId::Acp => "high",
         },
         (_, Complexity::High) => "high",
         (_, Complexity::Medium) => "medium",

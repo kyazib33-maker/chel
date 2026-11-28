@@ -29,6 +29,7 @@ const providerNames: Record<ProviderId, string> = {
   claude_code: "Claude Code",
   codex: "Codex CLI",
   antigravity: "Antigravity",
+  acp: "Agente ACP",
 };
 
 const AgentNodeView = memo(({ data, selected }: NodeProps<AgentCanvasNode>) => (

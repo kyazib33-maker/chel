@@ -6,6 +6,8 @@ use thiserror::Error;
 pub enum AdapterError {
     #[error("prompt vazio")]
     EmptyPrompt,
+    #[error("agente ACP sem comando")]
+    MissingAcpCommand,
     #[error("effort inválido para {provider:?}: {effort}")]
     InvalidEffort {
         provider: ProviderId,
@@ -113,6 +115,35 @@ pub fn build_process_spec(request: AgentLaunchRequest) -> Result<ProcessSpec, Ad
             }
             "agy"
         }
+        ProviderId::Acp => {
+            // Chel's own executable runs the ACP bridge: it talks JSON-RPC with the agent and
+            // prints Claude-style JSON lines, so the chat reads every agent the same way.
+            if request.acp_command.is_empty() {
+                return Err(AdapterError::MissingAcpCommand);
+            }
+            let config = serde_json::json!({
+                "command": request.acp_command,
+                "prompt": request.prompt,
+                "cwd": request.cwd,
+                "resume_id": request.resume_id,
+                "auto_mode": request.auto_mode,
+                "model": request.model,
+            });
+            args.extend(["--acp-bridge".into(), config.to_string()]);
+            return Ok(ProcessSpec {
+                provider: Some(request.provider),
+                display_name: request.display_name.unwrap_or_else(|| "ACP task".into()),
+                model: request.model,
+                effort: None,
+                program: std::env::current_exe()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| "chel-desktop.exe".into()),
+                args,
+                cwd: request.cwd,
+                env: BTreeMap::new(),
+                timeout_seconds: None,
+            });
+        }
     };
 
     Ok(ProcessSpec {
@@ -134,7 +165,7 @@ fn validate_effort(provider: ProviderId, effort: &str) -> Result<(), AdapterErro
     let allowed = match provider {
         ProviderId::ClaudeCode => &["low", "medium", "high", "max"][..],
         ProviderId::Codex => &["low", "medium", "high", "xhigh"][..],
-        ProviderId::Antigravity => &["low", "medium", "high"][..],
+        ProviderId::Antigravity | ProviderId::Acp => &["low", "medium", "high"][..],
     };
     if !allowed.contains(&effort.to_ascii_lowercase().as_str()) {
         return Err(AdapterError::InvalidEffort {

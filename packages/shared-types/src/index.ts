@@ -1,4 +1,4 @@
-export type ProviderId = "claude_code" | "codex" | "antigravity";
+export type ProviderId = "claude_code" | "codex" | "antigravity" | "acp";
 
 export type TaskStatus =
   | "queued"
@@ -41,6 +41,8 @@ export interface AgentLaunchRequest {
   allowed_tools?: string[];
   system_note?: string | null;
   auto_mode?: boolean;
+  /** For provider "acp": the agent command line, e.g. ["opencode", "acp"]. */
+  acp_command?: string[];
 }
 
 export type TaskEventPayload =

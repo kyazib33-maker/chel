@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowUp, FolderOpen, Square, Wand2, Zap } from "lucide-react";
 import { brand, effortName, ProviderMark } from "../../lib/providers";
 import { cancelTask, desktopBridgeAvailable, type ProviderId, type TaskSnapshot } from "../../lib/tauri";
-import { finished, parseChoices, prettyModel, splitAnswer, type Chat } from "./engine";
+import { attemptName, finished, parseChoices, prettyModel, splitAnswer, type Chat } from "./engine";
 import { useContextMenu } from "../../lib/contextMenu";
 import type { useChats } from "./useChats";
 import Markdown from "./Markdown";
@@ -68,14 +68,14 @@ export default function ChatView({ hub, tasks }: { hub: Hub; tasks: TaskSnapshot
           const provider = last?.provider ?? turn.route?.provider;
           const b = provider ? brand[provider] : null;
           const model = last?.modelName ?? (turn.route?.model ? prettyModel(turn.route.model) : null);
-          const effort = turn.route ? effortName[turn.route.effort] ?? turn.route.effort : null;
+          const effort = provider === "acp" ? null : turn.route ? effortName[turn.route.effort] ?? turn.route.effort : null;
           return <div key={turn.id} className="space-y-4">
             <div className="flex justify-end"><div onContextMenu={(e) => menu.open(e, [{ label: "Copiar", action: () => void navigator.clipboard.writeText(window.getSelection()?.toString() || turn.prompt) }])} className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-br-md bg-raised px-4 py-2.5 text-[14px] leading-relaxed text-zinc-100">{turn.prompt}</div></div>
             <div className="flex gap-3">
               <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full ring-1" style={{ background: b?.soft ?? "#1b1b21", ["--tw-ring-color" as string]: (b?.color ?? "#3f3f46") + "55" }}>{provider ? <ProviderMark provider={provider} size={15} /> : <Wand2 size={13} className="text-muted" />}</div>
               <div className="min-w-0 flex-1" onContextMenu={(e) => menu.open(e, [{ label: "Copiar", action: () => void navigator.clipboard.writeText(window.getSelection()?.toString() || reply || turn.prompt) }])}>
                 <div className="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px]" title={turn.route?.rationale.join("\n")}>
-                  {b ? <span className="font-semibold" style={{ color: b.color }}>{b.name}</span> : <span className="text-muted">Escolhendo a IA…</span>}
+                  {b ? <span className="font-semibold" style={{ color: b.color }}>{last ? attemptName(last) : b.name}</span> : <span className="text-muted">Escolhendo a IA…</span>}
                   {model && <span className="rounded-md bg-raised px-1.5 py-0.5 text-zinc-300">{model}</span>}
                   {effort && <span className="rounded-md bg-raised px-1.5 py-0.5 text-zinc-400">esforço {effort}</span>}
                   {running && <span className="flex items-center gap-1.5 text-muted"><span className="h-1.5 w-1.5 animate-pulse rounded-full" style={{ background: b?.color }} />trabalhando</span>}

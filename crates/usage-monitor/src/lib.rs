@@ -181,6 +181,7 @@ impl UsageMonitor {
                     ProviderId::ClaudeCode => (historical_data.sessions_scanned, historical_data.available, vec!["Tokens calculados a partir dos registros JSONL locais do Claude Code.".to_string()]),
                     ProviderId::Codex => (historical_data.sessions_scanned, historical_data.available, vec!["Tokens calculados a partir dos eventos token_count dos registros locais do Codex.".to_string()]),
                     ProviderId::Antigravity => (0, false, vec!["Formato de histórico local do Antigravity ainda não foi verificado; métricas dependem dos eventos emitidos pelo CLI durante a execução.".to_string()]),
+                    ProviderId::Acp => (0, false, vec!["Modelo local (Ollama): sem cota e sem custo.".to_string()]),
                 };
                 if provider == ProviderId::Antigravity && !live_available {
                     notes.push("Nenhuma métrica de tokens foi exposta pelo stream nesta sessão.".into());
@@ -337,6 +338,7 @@ fn apply_live_usage(provider: ProviderId, value: &Value, task: &mut LiveTaskUsag
                 task.has_usage = true;
             }
         }
+        ProviderId::Acp => {}
     }
 }
 

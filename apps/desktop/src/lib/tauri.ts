@@ -13,6 +13,7 @@ export type {
 } from "@orchestrator/shared-types";
 
 export const desktopBridgeAvailable = isTauri();
+export const installedPrograms = (names: string[]) => invoke<string[]>("installed_programs", { names });
 export const launchAgent = (request: AgentLaunchRequest) => invoke<string>("start_agent_task", { request });
 export const cancelTask = (taskId: string) => invoke<void>("cancel_task", { taskId });
 export const listTasks = () => invoke<TaskSnapshot[]>("list_tasks");
@@ -105,7 +106,7 @@ export const onClaudeEvent = (handler: (event: ClaudeEvent) => void): Promise<Un
 
 
 export type ManagedSession = {
-  id: string; provider: "claude_code" | "codex" | "antigravity";
+  id: string; provider: "claude_code" | "codex" | "antigravity" | "acp";
   external_session_id: string | null; cwd: string; model: string | null; status: string;
   recovery_mode: "native_resume" | "metadata_only" | "unsupported"; recovery_note: string;
   started_at: string; updated_at: string; last_error: string | null;

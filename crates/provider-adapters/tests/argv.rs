@@ -15,6 +15,7 @@ fn request(provider: ProviderId) -> AgentLaunchRequest {
         allowed_tools: Vec::new(),
         system_note: None,
         auto_mode: false,
+        acp_command: vec![],
     }
 }
 
@@ -116,4 +117,16 @@ fn auto_mode_adds_each_providers_full_access_flag_and_off_adds_none() {
         let off = flag(p, false);
         assert!(!off.contains("bypassPermissions") && !off.contains("danger-full-access") && !off.contains("skip-permissions"));
     }
+}
+
+#[test]
+fn acp_agents_run_through_chel_bridge() {
+    let mut req = request(ProviderId::Acp);
+    assert!(build_process_spec(req.clone()).is_err(), "an ACP agent needs its command");
+    req.acp_command = vec!["opencode".into(), "acp".into()];
+    let spec = build_process_spec(req).unwrap();
+    assert_eq!(spec.args[0], "--acp-bridge");
+    let config: serde_json::Value = serde_json::from_str(&spec.args[1]).unwrap();
+    assert_eq!(config["command"], serde_json::json!(["opencode", "acp"]));
+    assert_eq!(config["prompt"], "Implementar endpoint de saúde");
 }

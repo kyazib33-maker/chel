@@ -18,6 +18,7 @@ members = [
   "crates/provider-runtime",
   "crates/agent-router",
   "crates/orchestrator-intelligence",
+  "crates/acp-bridge",
   "apps/desktop/src-tauri",
 ]
 

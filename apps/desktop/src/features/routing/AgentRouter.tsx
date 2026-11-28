@@ -2,7 +2,7 @@ import { useState } from "react";
 import { ArrowRight, BrainCircuit, GitBranch, ShieldCheck } from "lucide-react";
 import { buildDelegationBlueprint, compileAndSaveDelegationWorkflow, recommendAgentRoute, type DelegationBlueprint, type RouteRecommendation, type ProviderId } from "../../lib/tauri";
 
-const names: Record<ProviderId, string> = { claude_code: "Claude Code", codex: "Codex CLI", antigravity: "Antigravity" };
+const names: Record<ProviderId, string> = { claude_code: "Claude Code", codex: "Codex CLI", antigravity: "Antigravity", acp: "Agente ACP" };
 const panel = "rounded-xl border border-line bg-panel p-5";
 const input = "mt-1.5 w-full rounded-lg border border-line bg-canvas px-3 py-2.5 text-xs text-zinc-100 outline-none focus:border-accent";
 

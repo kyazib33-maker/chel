@@ -3,7 +3,7 @@ import { Database, RefreshCw, RotateCcw, Play, Download } from "lucide-react";
 import { desktopBridgeAvailable, listManagedSessions, importAntigravityWorkspaceSession, resumeAntigravitySession, resumeClaudeSession, resumeCodexSession, type ManagedSession } from "../../lib/tauri";
 
 const providerName: Record<ManagedSession["provider"], string> = {
-  claude_code: "Claude Code", codex: "Codex App Server", antigravity: "Antigravity",
+  claude_code: "Claude Code", codex: "Codex App Server", antigravity: "Antigravity", acp: "Agente ACP",
 };
 const statusLabel: Record<string, string> = {
   starting: "Iniciando", running: "Executando", idle: "Ociosa", awaiting_approval: "Aguardando aprovação",

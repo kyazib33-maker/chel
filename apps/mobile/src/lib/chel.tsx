@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { AppState } from "react-native";
 import { forgetRemoteConnection, loadRemoteConnection, pairWithCode, pairWithHost, remoteFetch, type RemoteConnection } from "./remote";
 
-export type ProviderId = "claude_code" | "codex" | "antigravity";
+export type ProviderId = "claude_code" | "codex" | "antigravity" | "acp";
 export type Turn = { id: string; prompt: string; at: number; notes: string[]; error: string | null; provider: ProviderId | null; model: string | null; effort: string | null; answer: string; status: string | null; task_id: string | null; steps?: string[]; denials?: Array<{ tool: string; target: string; dir: string | null }>; retried?: boolean };
 export type Chat = { id: string; title: string; folder: string; pinned?: boolean; auto?: boolean; updatedAt: number; turns: Turn[] };
 export type Working = { chat_id: string; chat_title: string; provider: ProviderId | null; model: string | null; effort: string | null; since: number; task_id: string; status: string; subagents: Array<{ description: string; kind: string; done: boolean }> };
@@ -14,6 +14,7 @@ export const brand: Record<ProviderId, { name: string; color: string; soft: stri
   claude_code: { name: "Claude", color: "#D97757", soft: "rgba(217,119,87,0.13)", glyph: "✳" },
   codex: { name: "Codex", color: "#F4F4F5", soft: "rgba(244,244,245,0.08)", glyph: "⬡" },
   antigravity: { name: "Antigravity", color: "#4285F4", soft: "rgba(66,133,244,0.13)", glyph: "◉" },
+  acp: { name: "Agente ACP", color: "#34D399", soft: "rgba(52,211,153,0.13)", glyph: "⌁" },
 };
 export const effortName: Record<string, string> = { low: "baixo", medium: "médio", high: "alto", xhigh: "muito alto", max: "máximo" };
 export const finished = ["succeeded", "failed", "cancelled", "quota_exceeded"];

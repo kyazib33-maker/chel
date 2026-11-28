@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Check, Loader2, RefreshCw } from "lucide-react";
 import { brand, effortName, ProviderMark } from "../../lib/providers";
 import type { ProviderId, TaskSnapshot } from "../../lib/tauri";
-import { finished } from "./engine";
+import { attemptName, finished } from "./engine";
 import type { useChats } from "./useChats";
 
 type Hub = ReturnType<typeof useChats>;
@@ -40,7 +40,7 @@ export default function ActivityPanel({ hub, tasks }: { hub: Hub; tasks: TaskSna
           const b = brand[last.provider];
           const subs = subagents.filter((s) => s.taskId === last.taskId);
           return <button key={last.taskId} onClick={() => hub.setActiveId(chat.id)} className="w-full rounded-xl border p-3 text-left transition hover:brightness-125" style={{ borderColor: b.color + "40", background: b.soft }}>
-            <div className="flex items-center gap-2"><ProviderMark provider={last.provider} size={14} /><span className="text-[12px] font-semibold" style={{ color: b.color }}>{b.name}</span><span className="ml-auto text-[10px] text-muted">{elapsed(turn.at)}</span></div>
+            <div className="flex items-center gap-2"><ProviderMark provider={last.provider} size={14} /><span className="text-[12px] font-semibold" style={{ color: b.color }}>{attemptName(last)}</span><span className="ml-auto text-[10px] text-muted">{elapsed(turn.at)}</span></div>
             <p className="mt-1 truncate text-[12px] text-zinc-300">{chat.title}</p>
             <div className="mt-2 flex flex-wrap gap-1 text-[10px]">
               <span className="rounded bg-black/30 px-1.5 py-0.5 text-zinc-300">{last.modelName ?? "…"}</span>

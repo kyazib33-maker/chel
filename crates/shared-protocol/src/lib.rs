@@ -12,6 +12,8 @@ pub enum ProviderId {
     ClaudeCode,
     Codex,
     Antigravity,
+    /// Any agent that speaks the Agent Client Protocol (Gemini CLI, OpenCode, goose…), run through Chel's ACP bridge.
+    Acp,
 }
 
 impl ProviderId {
@@ -20,6 +22,7 @@ impl ProviderId {
             Self::ClaudeCode => "claude_code",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
+            Self::Acp => "acp",
         }
     }
 }
@@ -73,6 +76,9 @@ pub struct AgentLaunchRequest {
     /// Auto mode: the AI works on its own, with no permission prompts and full access to the PC.
     #[serde(default)]
     pub auto_mode: bool,
+    /// For `ProviderId::Acp`: the agent's command line, e.g. ["opencode", "acp"].
+    #[serde(default)]
+    pub acp_command: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

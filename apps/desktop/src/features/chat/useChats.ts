@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { cancelTask, defaultWorkspace, desktopBridgeAvailable, launchAgent, onRemoteChatCommand, publishChatState, modelCatalog, readQuotas, recommendAgentRoute, type ModelCatalog, type ProviderId, type ProviderQuota, type TaskEvent, type TaskSnapshot } from "../../lib/tauri";
-import { CHEL_NOTE, chooseModel, effortFor, finished, splitAnswer, names, newChat, prettyModel, handoffNote, readStreams, requestedProvider, titleFrom, type Chat, type Turn } from "./engine";
+import { cancelTask, defaultWorkspace, installedPrograms, desktopBridgeAvailable, launchAgent, onRemoteChatCommand, publishChatState, modelCatalog, readQuotas, recommendAgentRoute, type ModelCatalog, type ProviderId, type ProviderQuota, type TaskEvent, type TaskSnapshot } from "../../lib/tauri";
+import { ACP_AGENTS, acpAgent, attemptName, requestedAcpAgent, type AcpAgent, CHEL_NOTE, chooseModel, effortFor, finished, splitAnswer, names, newChat, prettyModel, handoffNote, readStreams, requestedProvider, titleFrom, type Chat, type Turn } from "./engine";
 
 function load<T>(key: string, fallback: T): T { try { const v = localStorage.getItem(key); return v ? JSON.parse(v) as T : fallback; } catch { return fallback; } }
 function save(key: string, value: unknown) { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* ignore */ } }
@@ -27,6 +27,8 @@ export function useChats(tasks: TaskSnapshot[], events: TaskEvent[]) {
   const catalog = useRef<ModelCatalog | null>(null);
   const quotasRef = useRef<ProviderQuota[]>([]);
   quotasRef.current = quotas;
+  // ACP agents found on this PC, in registry order: the last resort after Claude, Codex and Antigravity.
+  const acpRef = useRef<AcpAgent[]>([]);
 
   useEffect(() => save("psylium.chats", chats.map((c) => ({ ...c, turns: c.turns.slice(-200) }))), [chats]);
   useEffect(() => save("psylium.activeChat", activeId), [activeId]);
@@ -34,6 +36,7 @@ export function useChats(tasks: TaskSnapshot[], events: TaskEvent[]) {
     if (!desktopBridgeAvailable) return;
     void defaultWorkspace().then(setFallbackDir).catch(() => undefined);
     void modelCatalog().then((c) => { catalog.current = c; }).catch(() => undefined);
+    void installedPrograms(ACP_AGENTS.map((a) => a.command[0])).then((found) => { acpRef.current = ACP_AGENTS.filter((a) => found.includes(a.command[0])); }).catch(() => undefined);
     void refreshQuotas();
     const timer = window.setInterval(() => void refreshQuotas(), 180_000);
     return () => window.clearInterval(timer);
@@ -76,14 +79,19 @@ export function useChats(tasks: TaskSnapshot[], events: TaskEvent[]) {
   }, [streams, chats]);
 
   /** Resume this AI's own session in the chat, plus a short summary of the turns it never saw. */
-  function contextFor(earlier: Turn[], provider: ProviderId): { resumeId: string | null; note: string } {
+  function contextFor(earlier: Turn[], provider: ProviderId, agent?: string): { resumeId: string | null; note: string } {
     const finalOf = (t: Turn) => t.attempts[t.attempts.length - 1];
-    const resumeId = [...earlier].reverse().map(finalOf).find((a) => a?.sessionId && a.provider === provider)?.sessionId ?? null;
-    const answered = earlier.map((t) => finalOf(t)?.provider);
-    const missed = earlier.filter((_, i) => i > answered.lastIndexOf(provider) && answered[i] !== provider);
+    const me = slot({ provider, agent });
+    const resumeId = [...earlier].reverse().map(finalOf).find((a) => a?.sessionId && slot(a) === me)?.sessionId ?? null;
+    const answered = earlier.map((t) => { const a = finalOf(t); return a ? slot(a) : undefined; });
+    const missed = earlier.filter((_, i) => i > answered.lastIndexOf(me) && answered[i] !== me);
     const handoff = handoffNote(missed, (t) => { const a = finalOf(t); return (a && splitAnswer(streams.replies.get(a.taskId) ?? [], streams.finals.get(a.taskId)).answer) || t.answer || ""; });
     return { resumeId, note: handoff ? `${CHEL_NOTE}\n\n${handoff}` : CHEL_NOTE };
   }
+
+  /** Each ACP agent is its own AI for sessions and fallback; built-in providers are one each. */
+  const slot = (a: { provider: ProviderId; agent?: string }) => a.provider === "acp" ? `acp:${a.agent}` : a.provider;
+  const acpCommand = (agent?: string) => acpAgent(agent)?.command ?? [];
 
   // When an AI fails before answering, hand the message to the next AI that still has quota.
   useEffect(() => {
@@ -92,17 +100,22 @@ export function useChats(tasks: TaskSnapshot[], events: TaskEvent[]) {
       if (!last || !turn.route || turn.error) continue;
       const task = tasks.find((t) => t.task_id === last.taskId);
       if (!task || !["failed", "quota_exceeded"].includes(task.status) || streams.replies.get(last.taskId)?.length) continue;
-      const tried = turn.attempts.map((a) => a.provider);
-      const next = turn.route.fallback_order.find((p) => !tried.includes(p) && hasQuota(p));
+      const tried = turn.attempts.map(slot);
+      const builtIn = turn.route.fallback_order.find((p) => !tried.includes(p) && hasQuota(p));
+      // After the built-in AIs, try each installed ACP agent once.
+      const acp = builtIn ? undefined : acpRef.current.find((a) => !tried.includes(`acp:${a.id}`));
+      const next: ProviderId | undefined = builtIn ?? (acp ? "acp" : undefined);
       const why = streams.failures.get(last.taskId) ?? task.last_error ?? "erro desconhecido";
       if (!next) { patchTurn(chat.id, turn.id, { error: `Nenhuma IA conseguiu responder. Último motivo: ${why}` }); continue; }
-      const effort = effortFor(turn.route.complexity);
-      const chosen = chooseModel(next, turn.route.complexity, catalog.current, quotasRef.current);
-      patchTurn(chat.id, turn.id, (t) => ({ ...t, attempts: [...t.attempts, { provider: next, taskId: "pending", model: chosen.id, modelName: chosen.name }], notes: [...t.notes, `${names[last.provider]} não conseguiu (${why}). Tentando com ${names[next]}…`] }));
+      const agent = acp?.id;
+      const effort = next === "acp" ? null : effortFor(turn.route.complexity);
+      const chosen = next === "acp" ? { id: null, name: acp!.name } : chooseModel(next, turn.route.complexity, catalog.current, quotasRef.current, true);
+      const nextName = attemptName({ provider: next, agent });
+      patchTurn(chat.id, turn.id, (t) => ({ ...t, attempts: [...t.attempts, { provider: next, agent, taskId: "pending", model: chosen.id, modelName: chosen.name }], notes: [...t.notes, `${attemptName(last)} não conseguiu (${why}). Tentando com ${nextName}…`] }));
       const cwd = turn.cwd || chat.folder || fallbackDir;
       const earlier = chat.turns.slice(0, chat.turns.findIndex((t) => t.id === turn.id)).filter((t) => (t.cwd ?? cwd) === cwd);
-      const ctx = contextFor(earlier, next);
-      void launchAgent({ provider: next, prompt: turn.prompt, cwd, model: chosen.id, effort, display_name: `${names[next]} · ${chat.title}`, resume_id: ctx.resumeId, add_dirs: chat.grants?.dirs ?? [], allowed_tools: chat.grants?.tools ?? [], system_note: ctx.note, auto_mode: !!chat.auto })
+      const ctx = contextFor(earlier, next, agent);
+      void launchAgent({ provider: next, prompt: turn.prompt, cwd, model: chosen.id, effort, display_name: `${nextName} · ${chat.title}`, resume_id: ctx.resumeId, add_dirs: chat.grants?.dirs ?? [], allowed_tools: chat.grants?.tools ?? [], system_note: ctx.note, auto_mode: !!chat.auto, acp_command: acpCommand(agent) })
         .then((taskId) => patchTurn(chat.id, turn.id, (t) => ({ ...t, attempts: t.attempts.map((a) => a.taskId === "pending" ? { ...a, taskId } : a) })))
         .catch((reason) => patchTurn(chat.id, turn.id, { error: String(reason) }));
     }
@@ -123,15 +136,22 @@ export function useChats(tasks: TaskSnapshot[], events: TaskEvent[]) {
       const route = await recommendAgentRoute({ prompt, quality: "economy", preferred_provider: null, allow_antigravity: true });
       const sameFolder = chat.turns.filter((t) => (t.cwd ?? workDir) === workDir);
       const lastOf = (p?: ProviderId) => [...sameFolder].reverse().map((t) => t.attempts[t.attempts.length - 1]).find((a) => a?.sessionId && (!p || a.provider === p));
-      const wanted = forced !== "auto" ? forced : requestedProvider(prompt);
+      const askedAcp = forced === "auto" ? requestedAcpAgent(prompt) : null;
+      const wanted = forced !== "auto" ? forced : askedAcp ? "acp" : requestedProvider(prompt);
       const notes: string[] = [];
       let provider: ProviderId;
-      if (wanted) {
+      let agent: string | undefined;
+      if (wanted === "acp") {
+        // "@opencode …": an ACP agent the user named (it must be installed).
+        provider = "acp";
+        agent = askedAcp ?? acpRef.current[0]?.id;
+        if (!agent || !acpRef.current.some((a) => a.id === agent)) { update({ route, error: `${acpAgent(agent)?.name ?? "Esse agente"} não está instalado neste PC.` }); return; }
+      } else if (wanted) {
         provider = wanted;
         if (!hasQuota(wanted)) notes.push(`${names[wanted]} parece estar sem cota agora; tentando mesmo assim.`);
       } else {
         const previous = lastOf();
-        if (previous && hasQuota(previous.provider)) provider = previous.provider;
+        if (previous && hasQuota(previous.provider)) { provider = previous.provider; agent = previous.agent; }
         else {
           const order = [route.provider, ...route.fallback_order.filter((p) => p !== route.provider)];
           const pick = order.find(hasQuota);
@@ -141,17 +161,17 @@ export function useChats(tasks: TaskSnapshot[], events: TaskEvent[]) {
           provider = pick;
         }
       }
-      const { resumeId, note } = contextFor(sameFolder, provider);
+      const { resumeId, note } = contextFor(sameFolder, provider, agent);
       // A short follow-up ("ok", "???") must not drop the conversation to a weaker model.
       const rank = { low: 0, medium: 1, high: 2 } as const;
       const before = chat.turns.map((t) => t.route?.complexity).filter(Boolean) as Array<keyof typeof rank>;
       const complexity = [route.complexity as keyof typeof rank, ...before].reduce((a, b) => (rank[b] ?? 0) > (rank[a] ?? 0) ? b : a, "low" as keyof typeof rank);
-      const effort = effortFor(complexity);
-      const chosen = chooseModel(provider, complexity, catalog.current, quotasRef.current, sameFolder.length > 0);
-      update({ route: { ...route, complexity, provider, model: chosen.id, effort }, notes });
-      const taskId = await launchAgent({ provider, prompt, cwd: workDir, model: chosen.id, effort, display_name: `${names[provider]} · ${chat.title === "Nova conversa" ? titleFrom(prompt) : chat.title}`, resume_id: resumeId,
-        add_dirs: chat.grants?.dirs ?? [], allowed_tools: chat.grants?.tools ?? [], system_note: note, auto_mode: !!chat.auto });
-      update({ attempts: [{ provider, taskId, model: chosen.id, modelName: chosen.name }] });
+      const effort = provider === "acp" ? null : effortFor(complexity);
+      const chosen = provider === "acp" ? { id: null, name: acpAgent(agent)?.name ?? "Agente ACP" } : chooseModel(provider, complexity, catalog.current, quotasRef.current, sameFolder.length > 0);
+      update({ route: { ...route, complexity, provider, model: chosen.id, effort: effort ?? route.effort }, notes });
+      const taskId = await launchAgent({ provider, prompt, cwd: workDir, model: chosen.id, effort, display_name: `${attemptName({ provider, agent })} · ${chat.title === "Nova conversa" ? titleFrom(prompt) : chat.title}`, resume_id: resumeId,
+        add_dirs: chat.grants?.dirs ?? [], allowed_tools: chat.grants?.tools ?? [], system_note: note, auto_mode: !!chat.auto, acp_command: acpCommand(agent) });
+      update({ attempts: [{ provider, agent, taskId, model: chosen.id, modelName: chosen.name }] });
     } catch (reason) { update({ error: String(reason) }); }
     finally { setBusy((b) => ({ ...b, [chatId]: false })); }
   }

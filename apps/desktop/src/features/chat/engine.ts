@@ -1,17 +1,17 @@
 import type { ModelCatalog, ProviderId, ProviderQuota, RouteRecommendation, TaskEvent } from "../../lib/tauri";
 
 export type Quality = "economy" | "balanced" | "maximum";
-export type Attempt = { provider: ProviderId; taskId: string; sessionId?: string; model?: string | null; modelName?: string };
+export type Attempt = { provider: ProviderId; agent?: string; taskId: string; sessionId?: string; model?: string | null; modelName?: string };
 export type Turn = { id: string; prompt: string; route: RouteRecommendation | null; attempts: Attempt[]; error: string | null; notes: string[]; at: number; answer?: string; steps?: string[]; cwd?: string; denials?: Denial[]; retried?: boolean };
 export type Chat = { id: string; title: string; turns: Turn[]; folder: string; quality: Quality; updatedAt: number; pinned?: boolean; auto?: boolean; grants?: { dirs: string[]; tools: string[] } };
 /** Something the AI tried to do and was blocked from, waiting for the user's OK. */
 export type Denial = { tool: string; target: string; dir: string | null };
 export type Subagent = { id: string; taskId: string; description: string; kind: string; done: boolean };
 
-export const names: Record<ProviderId, string> = { claude_code: "Claude", codex: "Codex", antigravity: "Antigravity" };
+export const names: Record<ProviderId, string> = { claude_code: "Claude", codex: "Codex", antigravity: "Antigravity", acp: "Agente ACP" };
 export const qualityLabel: Record<Quality, string> = { economy: "Econômico", balanced: "Equilibrado", maximum: "Caprichado" };
 export const finished = ["succeeded", "failed", "cancelled", "quota_exceeded"];
-export const validEffort: Record<ProviderId, string[]> = { claude_code: ["low", "medium", "high", "max"], codex: ["low", "medium", "high", "xhigh"], antigravity: ["low", "medium", "high", "xhigh", "max"] };
+export const validEffort: Record<ProviderId, string[]> = { claude_code: ["low", "medium", "high", "max"], codex: ["low", "medium", "high", "xhigh"], antigravity: ["low", "medium", "high", "xhigh", "max"], acp: [] };
 
 function json(line: string): Record<string, any> | null {
   const t = line.trim();
@@ -145,6 +145,31 @@ export function handoffNote(missed: Turn[], answerOf: (t: Turn) => string): stri
 function content(d: Record<string, any>): string | null {
   const text = (d.message?.content ?? []).filter((c: { type: string }) => c.type === "text").map((c: { text: string }) => c.text).join("");
   return text || null;
+}
+
+/**
+ * Agents Chel can drive through the Agent Client Protocol bridge. Adding one is just a line here.
+ * Only the installed ones are used (checked at start-up); they come after Claude, Codex and Antigravity.
+ * `command` is how each CLI starts in ACP mode, per its own docs.
+ */
+export type AcpAgent = { id: string; name: string; command: string[] };
+export const ACP_AGENTS: AcpAgent[] = [
+  { id: "opencode", name: "OpenCode", command: ["opencode", "acp"] },
+  { id: "gemini", name: "Gemini CLI", command: ["gemini", "--experimental-acp"] },
+  { id: "qwen", name: "Qwen Code", command: ["qwen", "--experimental-acp"] },
+  { id: "goose", name: "goose", command: ["goose", "acp"] },
+  { id: "kimi", name: "Kimi CLI", command: ["kimi", "--acp"] },
+  { id: "copilot", name: "GitHub Copilot", command: ["copilot", "--acp"] },
+  { id: "auggie", name: "Auggie", command: ["auggie", "--acp"] },
+];
+export const acpAgent = (id: string | undefined) => ACP_AGENTS.find((a) => a.id === id);
+/** Display name of whoever answered: the ACP agent's own name, or the provider's. */
+export const attemptName = (a: { provider: ProviderId; agent?: string }) => (a.provider === "acp" && acpAgent(a.agent)?.name) || names[a.provider];
+
+/** "@opencode", "@qwen"… → the ACP agent the user asked for, if any. */
+export function requestedAcpAgent(prompt: string): string | null {
+  const p = prompt.toLowerCase();
+  return ACP_AGENTS.find((a) => new RegExp(`(?:^|\\s)@${a.id}\\b`).test(p))?.id ?? null;
 }
 
 /** Top-of-line models Chel never uses, to keep costs down (Claude: Fable/Mythos; GPT: Astra/Terra; Antigravity: Argon). */
