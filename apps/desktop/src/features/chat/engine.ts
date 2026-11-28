@@ -44,6 +44,7 @@ export function readStreams(events: TaskEvent[]) {
   const subagents = new Map<string, Subagent>();
   const finals = new Map<string, string>();
   const denials = new Map<string, Denial[]>();
+  const lastErr = new Map<string, string>();
   for (const event of events) {
     if (event.payload.type !== "output") continue;
     const line = event.payload.data.line;
@@ -78,6 +79,8 @@ export function readStreams(events: TaskEvent[]) {
     }
     const why = failureText(line);
     if (why) { failures.set(event.task_id, why); continue; }
+    // Last plain stderr line: shown as the reason when the CLI just exits with a code.
+    if (event.payload.data.stream === "stderr" && !d && line.trim()) lastErr.set(event.task_id, line.trim().slice(0, 200));
     if (event.payload.data.stream !== "stdout") continue;
     let piece: string | null = null;
     if (!d) piece = line.trim() || null;
@@ -87,6 +90,7 @@ export function readStreams(events: TaskEvent[]) {
     else if (d.event === "result" && d.result?.response) piece = d.result.response;
     if (piece) replies.set(event.task_id, [...(replies.get(event.task_id) ?? []), piece]);
   }
+  for (const [id, err] of lastErr) if (!failures.has(id)) failures.set(id, err);
   return { replies, failures, sessions, models, subagents, finals, denials };
 }
 

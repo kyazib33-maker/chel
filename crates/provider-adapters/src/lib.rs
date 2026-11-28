@@ -34,6 +34,18 @@ pub fn build_process_spec(request: AgentLaunchRequest) -> Result<ProcessSpec, Ad
             );
         }
     }
+    // Windows caps a command line (8191 chars through the npm .cmd shims, 32767 at most; error 206).
+    // A long message goes in a .txt and the AI is asked to read it.
+    if request.prompt.chars().count() > LONG_PROMPT_CHARS {
+        if let Some((path, dir)) = save_long_prompt(&request.prompt) {
+            request.prompt = format!(
+                "A mensagem do usuário é longa e foi salva neste arquivo de texto: {path}\nLeia o arquivo inteiro e responda a ela como se tivesse sido escrita aqui."
+            );
+            if !request.add_dirs.contains(&dir) {
+                request.add_dirs.push(dir);
+            }
+        }
+    }
     let mut args = Vec::new();
     let program = match request.provider {
         ProviderId::ClaudeCode => {
@@ -159,6 +171,22 @@ pub fn build_process_spec(request: AgentLaunchRequest) -> Result<ProcessSpec, Ad
         env: BTreeMap::new(),
         timeout_seconds: None,
     })
+}
+
+/// Above this the message goes to a .txt (the shell wrapping can triple its size on the command line).
+pub const LONG_PROMPT_CHARS: usize = 2500;
+
+/// Writes the message to `%TEMP%\chel-mensagens\<time>.txt`; returns (file, folder).
+fn save_long_prompt(prompt: &str) -> Option<(String, String)> {
+    let dir = std::env::temp_dir().join("chel-mensagens");
+    std::fs::create_dir_all(&dir).ok()?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = dir.join(format!("mensagem-{stamp}.txt"));
+    std::fs::write(&path, prompt).ok()?;
+    Some((path.to_string_lossy().into_owned(), dir.to_string_lossy().into_owned()))
 }
 
 fn validate_effort(provider: ProviderId, effort: &str) -> Result<(), AdapterError> {

@@ -130,3 +130,18 @@ fn acp_agents_run_through_chel_bridge() {
     assert_eq!(config["command"], serde_json::json!(["opencode", "acp"]));
     assert_eq!(config["prompt"], "Implementar endpoint de saúde");
 }
+
+#[test]
+fn long_messages_go_to_a_text_file() {
+    for provider in [ProviderId::ClaudeCode, ProviderId::Codex, ProviderId::Antigravity] {
+        let mut req = request(provider);
+        let long = "ação ".repeat(3000);
+        req.prompt = long.clone();
+        let spec = build_process_spec(req).unwrap();
+        let joined = spec.args.join(" ");
+        assert!(joined.len() < 4000, "{provider:?} command line still long");
+        let path = joined.split("arquivo de texto: ").nth(1).unwrap().split('\n').next().unwrap();
+        assert!(std::fs::read_to_string(path).unwrap().starts_with(&long));
+        std::fs::remove_file(path).ok();
+    }
+}
