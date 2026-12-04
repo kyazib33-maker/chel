@@ -4,7 +4,7 @@ Chel é um app para conversar com várias IAs de programação ao mesmo tempo, n
 
 O Chel não pede chaves de API: usa o login que cada CLI já tem no seu PC.
 
-**Versão atual:** 0.2.8.
+**Versão atual:** 0.2.9.
 
 **Baixar:** [última versão](https://github.com/kyazib33-maker/chel/releases/latest) — `Chel_x.y.z_x64-setup.exe` (Windows) e `Chel_x.y.z_android-arm64.apk` (Android).
 
