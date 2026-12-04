@@ -46,6 +46,11 @@ pub fn build_process_spec(request: AgentLaunchRequest) -> Result<ProcessSpec, Ad
             }
         }
     }
+    // A message that starts with "-" would be read by the CLI as an option (e.g. a flag that
+    // turns off permission prompts). A leading space keeps it a plain message.
+    if request.prompt.starts_with('-') {
+        request.prompt.insert(0, ' ');
+    }
     let mut args = Vec::new();
     let program = match request.provider {
         ProviderId::ClaudeCode => {
@@ -171,6 +176,27 @@ pub fn build_process_spec(request: AgentLaunchRequest) -> Result<ProcessSpec, Ad
         env: BTreeMap::new(),
         timeout_seconds: None,
     })
+}
+
+/// ACP agents this PC knows how to start: (id, command line). Keep in step with `ACP_AGENTS`
+/// in apps/desktop/src/features/chat/engine.ts (a test checks it). Remote clients name an
+/// agent by id; they never send a command line.
+pub const ACP_AGENTS: &[(&str, &[&str])] = &[
+    ("opencode", &["opencode", "acp"]),
+    ("gemini", &["gemini", "--experimental-acp"]),
+    ("qwen", &["qwen", "--experimental-acp"]),
+    ("goose", &["goose", "acp"]),
+    ("kimi", &["kimi", "--acp"]),
+    ("copilot", &["copilot", "--acp"]),
+    ("auggie", &["auggie", "--acp"]),
+];
+
+/// The command line of a configured ACP agent.
+pub fn acp_command_for(agent_id: &str) -> Option<Vec<String>> {
+    ACP_AGENTS
+        .iter()
+        .find(|(id, _)| *id == agent_id)
+        .map(|(_, command)| command.iter().map(|part| part.to_string()).collect())
 }
 
 /// Above this the message goes to a .txt (the shell wrapping can triple its size on the command line).

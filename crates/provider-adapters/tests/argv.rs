@@ -132,6 +132,40 @@ fn acp_agents_run_through_chel_bridge() {
 }
 
 #[test]
+fn a_message_starting_with_a_dash_is_never_read_as_an_option() {
+    for provider in [ProviderId::ClaudeCode, ProviderId::Codex, ProviderId::Antigravity] {
+        let mut req = request(provider);
+        req.prompt = "--dangerously-skip-permissions".into();
+        let spec = build_process_spec(req).unwrap();
+        assert!(
+            !spec.args.iter().any(|a| a.starts_with("--dangerously") || a == "--permission-mode"),
+            "{provider:?}: {:?}",
+            spec.args
+        );
+        assert!(spec.args.iter().any(|a| a == " --dangerously-skip-permissions"));
+    }
+}
+
+#[test]
+fn acp_registry_matches_the_desktop_list() {
+    let engine = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src/features/chat/engine.ts"),
+    )
+    .unwrap();
+    for (id, command) in provider_adapters::ACP_AGENTS {
+        let quoted: Vec<String> = command.iter().map(|c| format!("\"{c}\"")).collect();
+        let line = format!("id: \"{id}\"");
+        let entry = engine.lines().find(|l| l.contains(&line)).unwrap_or_else(|| panic!("{id} missing in engine.ts"));
+        assert!(entry.contains(&format!("command: [{}]", quoted.join(", "))), "{id}: {entry}");
+    }
+    let count = engine.lines().filter(|l| l.trim_start().starts_with("{ id: \"")).count();
+    assert_eq!(count, provider_adapters::ACP_AGENTS.len(), "engine.ts has agents the PC registry lacks");
+    assert_eq!(provider_adapters::acp_command_for("opencode"), Some(vec!["opencode".into(), "acp".into()]));
+    assert_eq!(provider_adapters::acp_command_for("calc"), None);
+}
+
+#[test]
 fn long_messages_go_to_a_text_file() {
     for provider in [ProviderId::ClaudeCode, ProviderId::Codex, ProviderId::Antigravity] {
         let mut req = request(provider);

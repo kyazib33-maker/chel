@@ -1,5 +1,6 @@
 import * as SecureStore from "expo-secure-store";
 import { xchacha20poly1305 } from "@noble/ciphers/chacha";
+import { base64ToBytes, newChallenge, verifyHostProof } from "./hostProof";
 
 const CONNECTION_KEY = "chel.remote-connection.v1";
 
@@ -20,6 +21,8 @@ export interface RemoteConnection {
   device_token: string;
   paired_at: string;
   board?: Board;
+  /** This phone's secret with the PC, to check a new address before sending the token. */
+  host_key?: string;
 }
 
 /** Only accept the PC's Cloudflare tunnel (HTTPS) or a Tailscale address. */
@@ -79,6 +82,7 @@ export async function pairWithHost(
         device_token: body.device_token,
         paired_at: new Date().toISOString(),
         board: validBoard(pairing.board) ?? undefined,
+        host_key: typeof body.host_key === "string" ? body.host_key : undefined,
       };
       await SecureStore.setItemAsync(CONNECTION_KEY, JSON.stringify(connection));
       return connection;
@@ -115,17 +119,6 @@ function validBoard(board: Board | null | undefined): Board | null {
   return { topic: board.topic, key: board.key };
 }
 
-const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-function base64ToBytes(text: string): Uint8Array {
-  const clean = (text ?? "").replace(/[^A-Za-z0-9+/]/g, "");
-  const out: number[] = []; let bits = 0; let value = 0;
-  for (const ch of clean) {
-    value = (value << 6) | B64.indexOf(ch); bits += 6;
-    if (bits >= 8) { bits -= 8; out.push((value >> bits) & 0xff); }
-  }
-  return Uint8Array.from(out);
-}
-
 /** Decrypts a board message: base64(24-byte nonce || XChaCha20-Poly1305 ciphertext) → the tunnel URL. */
 export function openBoardMessage(message: string, key: string): string | null {
   try {
@@ -137,27 +130,74 @@ export function openBoardMessage(message: string, key: string): string | null {
   } catch { return null; }
 }
 
-/** Reads the PC's latest address from the board; saves and returns it when it changed. */
-async function refreshEndpoint(connection: RemoteConnection): Promise<RemoteConnection | null> {
-  if (!connection.board) return null;
+/**
+ * Asks the server at `endpoint` to prove it is this phone's PC. Sends no token: anyone can post
+ * an address to the board (the board key travels in the QR), so the token only goes to an
+ * address that answers with a proof made with this phone's own host key.
+ */
+async function isMyPc(connection: RemoteConnection, endpoint: string): Promise<boolean> {
+  if (!connection.host_key) return false;
+  const nonce = newChallenge();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10_000);
   try {
+    const response = await fetch(`${endpoint}/api/v1/host-proof`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_id: connection.device_id, endpoint, nonce }),
+      signal: controller.signal,
+    });
+    if (!response.ok) return false;
+    const body = await response.json() as { proof?: unknown };
+    return typeof body.proof === "string" && verifyHostProof(connection.host_key, connection.device_id, endpoint, nonce, body.proof);
+  } catch { return false; } finally { clearTimeout(timeout); }
+}
+
+class RepairNeededError extends Error {}
+
+/** Reads the PC's latest address from the board; saves and returns it once the PC proves it is there. */
+async function refreshEndpoint(connection: RemoteConnection): Promise<RemoteConnection | null> {
+  if (!connection.board) return null;
+  // Pairings from before host keys cannot check a new address: following it blindly could hand
+  // the token to someone else, so ask for a new pairing instead.
+  if (!connection.host_key) throw new RepairNeededError("O endereço do computador mudou. Pareie de novo: gere um QR no Chel do computador.");
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10_000);
+  let lines: string[];
+  try {
     const response = await fetch(`https://ntfy.sh/${connection.board.topic}/json?poll=1&since=12h`, { signal: controller.signal });
     if (!response.ok) return null;
-    const lines = (await response.text()).split("\n").filter(Boolean);
-    for (const line of lines.reverse()) {
-      const event = JSON.parse(line) as { event?: string; message?: string };
-      if (event.event !== "message" || !event.message) continue;
-      const url = openBoardMessage(event.message, connection.board.key);
-      if (!url) continue;
-      if (url === connection.endpoint) return null;
-      const updated = { ...connection, endpoint: url };
-      await SecureStore.setItemAsync(CONNECTION_KEY, JSON.stringify(updated));
-      return updated;
-    }
-    return null;
+    lines = (await response.text()).split("\n").filter(Boolean);
   } catch { return null; } finally { clearTimeout(timeout); }
+  const tried = new Set<string>([connection.endpoint]);
+  for (const line of lines.reverse()) {
+    let event: { event?: string; message?: string };
+    try { event = JSON.parse(line); } catch { continue; }
+    if (event.event !== "message" || !event.message) continue;
+    const url = openBoardMessage(event.message, connection.board.key);
+    if (!url || tried.has(url)) continue;
+    tried.add(url);
+    if (tried.size > 6) break; // a flood of fake addresses must not stall the app
+    if (!(await isMyPc(connection, url))) continue;
+    const updated = { ...connection, endpoint: url };
+    await SecureStore.setItemAsync(CONNECTION_KEY, JSON.stringify(updated));
+    return updated;
+  }
+  return null;
+}
+
+/** Pairings made before host keys: fetch this phone's key from the address it already trusts. */
+let hostKeyAskedAt = 0;
+async function ensureHostKey(connection: RemoteConnection): Promise<void> {
+  if (connection.host_key || Date.now() - hostKeyAskedAt < 5 * 60_000) return;
+  hostKeyAskedAt = Date.now();
+  try {
+    const body = await fetchFrom<{ host_key?: unknown }>(connection, "/api/v1/host-key", { method: "POST" });
+    if (typeof body?.host_key !== "string" || base64ToBytes(body.host_key).length !== 32) return;
+    const current = await loadRemoteConnection();
+    if (!current || current.device_id !== connection.device_id || current.endpoint !== connection.endpoint) return;
+    await SecureStore.setItemAsync(CONNECTION_KEY, JSON.stringify({ ...current, host_key: body.host_key }));
+  } catch { /* older PC version or offline: try again on the next request */ }
 }
 
 /** Cloudflare answers 502/530 when the PC's old tunnel is gone. */
@@ -167,11 +207,15 @@ export async function remoteFetch<T>(path: string, init: RequestInit = {}): Prom
   const connection = await loadRemoteConnection();
   if (!connection) throw new Error("Nenhum computador pareado.");
   try {
-    return await fetchFrom<T>(connection, path, init);
+    const result = await fetchFrom<T>(connection, path, init);
+    await ensureHostKey(connection);
+    return result;
   } catch (error) {
     // The PC may have a new tunnel address: look it up on the board and try once more.
     const gone = error instanceof RemoteHttpError ? TUNNEL_GONE.includes(error.status) : !init.signal?.aborted;
-    const updated = gone ? await refreshEndpoint(connection) : null;
+    let updated: RemoteConnection | null = null;
+    try { updated = gone ? await refreshEndpoint(connection) : null; }
+    catch (repair) { if (repair instanceof RepairNeededError) throw new Error(repair.message); throw repair; }
     if (!updated) throw error instanceof RemoteHttpError ? new Error(error.message) : error;
     return fetchFrom<T>(updated, path, init);
   }
@@ -245,7 +289,7 @@ export async function pairWithCode(code: string, deviceName: string): Promise<Re
     });
     const body = await response.json().catch(() => null);
     if (!response.ok) throw new Error(body?.error?.message ?? `Erro ${response.status}`);
-    const connection: RemoteConnection = { endpoint, device_id: body.device_id, device_token: body.device_token, paired_at: new Date().toISOString() };
+    const connection: RemoteConnection = { endpoint, device_id: body.device_id, device_token: body.device_token, paired_at: new Date().toISOString(), host_key: typeof body.host_key === "string" ? body.host_key : undefined };
     await SecureStore.setItemAsync(CONNECTION_KEY, JSON.stringify(connection));
     return connection;
   } catch (error) {

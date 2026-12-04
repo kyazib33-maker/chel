@@ -26,7 +26,9 @@ use serde::{Deserialize, Serialize};
 use session_manager::{ManagedSession, SessionRegistry};
 use session_manager::{RecoveryMode, SessionProvider};
 use sha2::{Digest, Sha256};
-use shared_protocol::{AgentLaunchRequest, TaskEvent, TaskEventPayload, TaskId, TaskSnapshot};
+use shared_protocol::{
+    AgentLaunchRequest, ProviderId, TaskEvent, TaskEventPayload, TaskId, TaskSnapshot,
+};
 use std::{
     collections::VecDeque,
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
@@ -116,6 +118,9 @@ pub struct PairResponse {
     pub device_id: String,
     pub device_token: String,
     pub server_time: DateTime<Utc>,
+    /// Per-device secret the phone uses to check it is talking to this PC (see `host_proof`)
+    /// before sending its token to an address read from the board.
+    pub host_key: String,
 }
 
 #[derive(Debug, Clone)]
@@ -163,11 +168,45 @@ impl ChatBridge {
     pub fn subscribe_commands(&self) -> broadcast::Receiver<serde_json::Value> { self.commands.subscribe() }
     fn snapshot(&self) -> serde_json::Value { self.state.read().map(|g| g.clone()).unwrap_or_default() }
     fn command(&self, command: serde_json::Value) -> Result<(), ApiError> {
-        const ALLOWED: [&str; 9] = ["send", "new_chat", "delete_chat", "rename_chat", "pin_chat", "set_folder", "cancel", "allow_retry", "toggle_auto"];
-        let kind = command.get("type").and_then(|t| t.as_str()).unwrap_or_default();
-        if !ALLOWED.contains(&kind) { return Err(ApiError::bad_request("comando de chat desconhecido")); }
+        let command = sanitize_chat_command(&command)?;
         self.commands.send(command).map(|_| ()).map_err(|_| ApiError::bad_request("o Chel do computador não está aberto"))
     }
+}
+
+/// Keeps only the fields each phone command needs, as short strings. Access settings (extra
+/// folders, tools, auto mode, agent command lines) never travel from the phone: the desktop
+/// builds every launch from its own state.
+fn sanitize_chat_command(command: &serde_json::Value) -> Result<serde_json::Value, ApiError> {
+    let kind = command.get("type").and_then(|t| t.as_str()).unwrap_or_default();
+    let fields: &[&str] = match kind {
+        "send" => &["chat_id", "prompt", "provider", "title"],
+        "new_chat" | "delete_chat" | "pin_chat" | "toggle_auto" => &["chat_id"],
+        "rename_chat" => &["chat_id", "title"],
+        "set_folder" => &["chat_id", "folder"],
+        "allow_retry" => &["chat_id", "turn_id"],
+        "cancel" => &["task_id"],
+        _ => return Err(ApiError::bad_request("comando de chat desconhecido")),
+    };
+    let mut clean = serde_json::Map::new();
+    clean.insert("type".into(), kind.into());
+    for field in fields {
+        match command.get(*field) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(value)) => {
+                let limit = if *field == "prompt" { 200_000 } else { 1_000 };
+                if value.len() > limit { return Err(ApiError::bad_request(format!("{field} longo demais"))); }
+                clean.insert((*field).into(), value.clone().into());
+            }
+            Some(_) => return Err(ApiError::bad_request(format!("{field} deve ser texto"))),
+        }
+    }
+    // Only the built-in AIs can be forced from the phone; anything else means automatic choice.
+    if let Some(provider) = clean.get("provider").and_then(|p| p.as_str()) {
+        if !["auto", "claude_code", "codex", "antigravity"].contains(&provider) {
+            clean.insert("provider".into(), "auto".into());
+        }
+    }
+    Ok(serde_json::Value::Object(clean))
 }
 
 #[derive(Clone)]
@@ -295,7 +334,7 @@ impl RemoteServerController {
     pub async fn revoke_device(&self, id: String) -> Result<(), RemoteServerError> {
         let active = self.active.lock().await;
         let server = active.as_ref().ok_or(RemoteServerError::NotRunning)?;
-        server.state.devices.revoke(id).await
+        server.revoke_device(id).await
     }
 }
 
@@ -389,12 +428,17 @@ impl RemoteServer {
             allowed_root: canonical_or_original(config.allowed_root),
             hub: EventHub::new(),
             chat,
+            revocations: broadcast::channel(16).0,
+            local_endpoints: info.endpoints.clone(),
+            tunnel_url: tunnel.as_ref().map(|t| t.url.clone()),
         });
         let router = Router::new()
             .route("/health", get(health))
             .route("/api/v1/chat/state", get(get_chat_state))
             .route("/api/v1/chat/command", post(post_chat_command))
             .route("/api/v1/pair", post(pair_device))
+            .route("/api/v1/host-proof", post(host_proof_handler))
+            .route("/api/v1/host-key", post(host_key_handler))
             .route("/api/v1/tasks", get(list_tasks).post(start_task))
             .route("/api/v1/tasks/{id}", get(get_task).delete(cancel_task))
             .route("/api/v1/usage", get(get_usage))
@@ -528,6 +572,13 @@ impl RemoteServer {
         })
     }
 
+    async fn revoke_device(&self, id: String) -> Result<(), RemoteServerError> {
+        self.state.devices.revoke(id.clone()).await?;
+        // Close the WebSockets this device still has open (requests are checked one by one).
+        let _ = self.state.revocations.send(id);
+        Ok(())
+    }
+
     async fn stop(self) {
         if let Some(t) = self.tunnel.as_ref() { t.stop(); }
         self.shutdown.cancel();
@@ -603,6 +654,29 @@ struct AppState {
     allowed_root: PathBuf,
     hub: EventHub,
     chat: ChatBridge,
+    /// Ids of devices just revoked: their open WebSockets close on receipt.
+    revocations: broadcast::Sender<String>,
+    /// Addresses of this PC (local/Tailscale endpoints and the live tunnel URL). The PC only
+    /// proves its identity for these, so a fake server cannot relay the proof.
+    local_endpoints: Vec<String>,
+    tunnel_url: Option<Arc<tokio::sync::RwLock<Option<String>>>>,
+}
+
+impl AppState {
+    async fn is_own_endpoint(&self, endpoint: &str) -> bool {
+        let wanted = normalize_endpoint(endpoint);
+        if self.local_endpoints.iter().any(|own| normalize_endpoint(own) == wanted) {
+            return true;
+        }
+        match self.tunnel_url.as_ref() {
+            Some(url) => url.read().await.as_deref().map(normalize_endpoint) == Some(wanted),
+            None => false,
+        }
+    }
+}
+
+fn normalize_endpoint(endpoint: &str) -> String {
+    endpoint.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
 #[derive(Clone)]
@@ -631,23 +705,67 @@ impl DeviceStore {
              );",
             )
             .map_err(|error| RemoteServerError::Database(error.to_string()))?;
+        // Devices paired before host keys existed have none; it is created on first request.
+        let has_host_key = connection
+            .prepare("SELECT 1 FROM pragma_table_info('paired_devices') WHERE name='host_key'")
+            .and_then(|mut statement| statement.exists([]))
+            .map_err(|error| RemoteServerError::Database(error.to_string()))?;
+        if !has_host_key {
+            connection
+                .execute_batch("ALTER TABLE paired_devices ADD COLUMN host_key TEXT;")
+                .map_err(|error| RemoteServerError::Database(error.to_string()))?;
+        }
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
     }
 
-    async fn add(&self, name: String, token: &str) -> Result<String, ApiError> {
+    /// Stores a new device; returns its id and host key.
+    async fn add(&self, name: String, token: &str) -> Result<(String, String), ApiError> {
         let store = self.clone();
         let token_hash = hash_token(token);
         tokio::task::spawn_blocking(move || {
             let id = Uuid::new_v4().to_string();
+            let host_key = new_host_key();
             let now = Utc::now().to_rfc3339();
             let connection = store.connection.lock().map_err(|_| ApiError::internal("database mutex poisoned"))?;
             connection.execute(
-                "INSERT INTO paired_devices(id, name, token_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![id, name, token_hash, now],
+                "INSERT INTO paired_devices(id, name, token_hash, created_at, host_key) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, name, token_hash, now, host_key],
             ).map_err(|error| ApiError::internal(error.to_string()))?;
-            Ok(id)
+            Ok((id, host_key))
+        }).await.map_err(|error| ApiError::internal(error.to_string()))?
+    }
+
+    /// Host key of an active device, creating it for devices paired before host keys existed.
+    async fn ensure_host_key(&self, device_id: String) -> Result<String, ApiError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let connection = store.connection.lock().map_err(|_| ApiError::internal("database mutex poisoned"))?;
+            connection.execute(
+                "UPDATE paired_devices SET host_key=?1 WHERE id=?2 AND host_key IS NULL AND revoked_at IS NULL",
+                params![new_host_key(), device_id],
+            ).map_err(|error| ApiError::internal(error.to_string()))?;
+            connection.query_row(
+                "SELECT host_key FROM paired_devices WHERE id=?1 AND revoked_at IS NULL",
+                params![device_id],
+                |row| row.get::<_, Option<String>>(0),
+            ).optional().map_err(|error| ApiError::internal(error.to_string()))?
+                .flatten()
+                .ok_or_else(|| ApiError::unauthorized("device token inválido ou revogado"))
+        }).await.map_err(|error| ApiError::internal(error.to_string()))?
+    }
+
+    /// Host key of an active device, if it has one.
+    async fn host_key(&self, device_id: String) -> Result<Option<String>, ApiError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let connection = store.connection.lock().map_err(|_| ApiError::internal("database mutex poisoned"))?;
+            connection.query_row(
+                "SELECT host_key FROM paired_devices WHERE id=?1 AND revoked_at IS NULL",
+                params![device_id],
+                |row| row.get::<_, Option<String>>(0),
+            ).optional().map(Option::flatten).map_err(|error| ApiError::internal(error.to_string()))
         }).await.map_err(|error| ApiError::internal(error.to_string()))?
     }
 
@@ -721,6 +839,36 @@ struct DeviceIdentity {
 
 fn hash_token(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn new_host_key() -> String {
+    use base64::Engine;
+    use chacha20poly1305::aead::{KeyInit, OsRng};
+    base64::engine::general_purpose::STANDARD.encode(chacha20poly1305::XChaCha20Poly1305::generate_key(&mut OsRng))
+}
+
+/// What the PC signs to prove who it is: the device, the address the phone used and its nonce.
+fn host_proof_binding(device_id: &str, endpoint: &str, nonce: &str) -> String {
+    format!("chel-host-proof-v1
+{device_id}
+{}
+{nonce}", normalize_endpoint(endpoint))
+}
+
+/// base64(24-byte nonce || tag): XChaCha20-Poly1305 over an empty message with the binding as
+/// associated data, under the device's host key. Only this PC and that phone know the key, so
+/// a server that saw the QR (board key) or was revoked cannot produce it.
+fn host_proof(host_key: &str, binding: &str, aead_nonce: [u8; 24]) -> Option<String> {
+    use base64::Engine;
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    let key = base64::engine::general_purpose::STANDARD.decode(host_key).ok()?;
+    let cipher = chacha20poly1305::XChaCha20Poly1305::new_from_slice(&key).ok()?;
+    let tag = cipher
+        .encrypt(chacha20poly1305::XNonce::from_slice(&aead_nonce), Payload { msg: b"", aad: binding.as_bytes() })
+        .ok()?;
+    let mut out = aead_nonce.to_vec();
+    out.extend(tag);
+    Some(base64::engine::general_purpose::STANDARD.encode(out))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -932,7 +1080,7 @@ async fn pair_device(
         return Err(ApiError::unauthorized("código de pareamento inválido"));
     }
     let token = format!("{}.{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let device_id = state
+    let (device_id, host_key) = state
         .devices
         .add(request.device_name.trim().to_string(), &token)
         .await?;
@@ -941,7 +1089,56 @@ async fn pair_device(
         device_id,
         device_token: token,
         server_time: Utc::now(),
+        host_key,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct HostProofRequest {
+    device_id: String,
+    /// The address the phone is calling (its origin, e.g. https://x.trycloudflare.com).
+    endpoint: String,
+    /// The phone's random challenge.
+    nonce: String,
+}
+
+/// Before sending its token to an address read from the board, the phone asks the server
+/// there to prove it is this PC. No token travels in this request.
+async fn host_proof_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<HostProofRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if request.nonce.len() < 16 || request.nonce.len() > 128 || request.device_id.len() > 64 {
+        return Err(ApiError::bad_request("pedido de prova inválido"));
+    }
+    // Sign only for this PC's own addresses: a fake server relaying the challenge here with
+    // its own address gets nothing, and a proof for our address does not match theirs.
+    if !state.is_own_endpoint(&request.endpoint).await {
+        return Err(ApiError::forbidden("endereço não pertence a este computador"));
+    }
+    let host_key = state
+        .devices
+        .host_key(request.device_id.clone())
+        .await?
+        .ok_or_else(|| ApiError::not_found("aparelho desconhecido"))?;
+    let aead_nonce: [u8; 24] = {
+        use chacha20poly1305::aead::{AeadCore, OsRng};
+        chacha20poly1305::XChaCha20Poly1305::generate_nonce(&mut OsRng).into()
+    };
+    let binding = host_proof_binding(&request.device_id, &request.endpoint, &request.nonce);
+    let proof = host_proof(&host_key, &binding, aead_nonce)
+        .ok_or_else(|| ApiError::internal("não consegui assinar a prova"))?;
+    Ok(Json(serde_json::json!({ "proof": proof })))
+}
+
+/// Gives a device paired before host keys existed its key, over the address it already uses.
+async fn host_key_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let device = authenticate_headers(&state, &headers).await?;
+    let host_key = state.devices.ensure_host_key(device.id).await?;
+    Ok(Json(serde_json::json!({ "host_key": host_key })))
 }
 
 fn bearer_token(headers: &HeaderMap) -> Result<&str, ApiError> {
@@ -1005,21 +1202,106 @@ async fn get_task(
         .ok_or_else(|| ApiError::not_found("tarefa não encontrada"))
 }
 
-async fn start_task(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(request): Json<AgentLaunchRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    authenticate_headers(&state, &headers).await?;
+/// What a remote client may ask for when starting a task. Access is decided by this PC:
+/// extra folders, pre-approved tools and auto mode are never taken from the client, and an
+/// ACP agent is named by id from the PC's own registry, never by command line.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoteTaskRequest {
+    provider: ProviderId,
+    prompt: String,
+    cwd: PathBuf,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    resume_id: Option<String>,
+    /// For provider "acp": an agent configured on this PC ("opencode", "gemini"…).
+    #[serde(default)]
+    acp_agent: Option<String>,
+    // Accepted only to refuse them clearly when a client tries to set them.
+    #[serde(default)]
+    add_dirs: Vec<String>,
+    #[serde(default)]
+    allowed_tools: Vec<String>,
+    #[serde(default)]
+    auto_mode: bool,
+    #[serde(default)]
+    acp_command: Vec<String>,
+}
+
+/// Auto mode (no permission prompts, full access) is never granted to tasks started through
+/// the remote API: it is a per-conversation choice kept on the PC.
+const REMOTE_TASKS_MAY_USE_AUTO_MODE: bool = false;
+
+/// A value that becomes a CLI argument (model, effort, session id): plain identifier only,
+/// never something the CLI could read as an option.
+fn plain_arg(value: Option<String>, field: &str) -> Result<Option<String>, ApiError> {
+    let Some(value) = value else { return Ok(None) };
+    let ok = !value.is_empty()
+        && value.len() <= 200
+        && !value.starts_with('-')
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || "._:/@-[]".contains(c));
+    if ok { Ok(Some(value)) } else { Err(ApiError::bad_request(format!("{field} inválido"))) }
+}
+
+fn remote_launch_request(
+    request: RemoteTaskRequest,
+    allowed_root: &FsPath,
+) -> Result<AgentLaunchRequest, ApiError> {
+    if !request.add_dirs.is_empty() || !request.allowed_tools.is_empty() {
+        return Err(ApiError::forbidden(
+            "pastas extras e ferramentas liberadas são definidas no computador, não pelo cliente remoto",
+        ));
+    }
+    if request.auto_mode && !REMOTE_TASKS_MAY_USE_AUTO_MODE {
+        return Err(ApiError::forbidden("o modo automático só pode ser ligado no computador"));
+    }
+    if !request.acp_command.is_empty() {
+        return Err(ApiError::forbidden(
+            "o comando do agente ACP vem do computador; envie acp_agent com o id de um agente configurado",
+        ));
+    }
+    let acp_command = match (request.provider, request.acp_agent.as_deref()) {
+        (ProviderId::Acp, Some(id)) => provider_adapters::acp_command_for(id)
+            .ok_or_else(|| ApiError::bad_request("agente ACP não configurado neste computador"))?,
+        (ProviderId::Acp, None) => return Err(ApiError::bad_request("informe acp_agent")),
+        (_, Some(_)) => return Err(ApiError::bad_request("acp_agent só vale para provider acp")),
+        (_, None) => Vec::new(),
+    };
     let cwd = std::fs::canonicalize(&request.cwd)
         .map_err(|_| ApiError::bad_request("cwd não existe ou não pode ser canonicalizado"))?;
-    if !path_is_within(&cwd, &state.allowed_root) {
+    if !cwd.is_dir() || !path_is_within(&cwd, allowed_root) {
         return Err(ApiError::forbidden(
             "diretório fora da raiz autorizada para controle remoto",
         ));
     }
-    let mut request = request;
-    request.cwd = cwd;
+    Ok(AgentLaunchRequest {
+        provider: request.provider,
+        prompt: request.prompt,
+        cwd,
+        model: plain_arg(request.model, "model")?,
+        effort: plain_arg(request.effort, "effort")?,
+        display_name: request.display_name.map(|name| name.chars().take(120).collect()),
+        resume_id: plain_arg(request.resume_id, "resume_id")?,
+        add_dirs: Vec::new(),
+        allowed_tools: Vec::new(),
+        system_note: None,
+        auto_mode: false,
+        acp_command,
+    })
+}
+
+async fn start_task(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<RemoteTaskRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authenticate_headers(&state, &headers).await?;
+    let request = remote_launch_request(request, &state.allowed_root)?;
     let spec =
         build_process_spec(request).map_err(|error| ApiError::bad_request(error.to_string()))?;
     let id = state
@@ -1672,6 +1954,8 @@ async fn websocket_handler(State(state): State<Arc<AppState>>, ws: WebSocketUpgr
 }
 
 async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
+    // Listen for revocations before checking the token, so none is missed in between.
+    let mut revocations = state.revocations.subscribe();
     let first = timeout(WS_AUTH_TIMEOUT, socket.recv()).await;
     let auth_text = match first {
         Ok(Some(Ok(Message::Text(text)))) => text,
@@ -1705,6 +1989,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
             return;
         }
     };
+    let device_id = device.id.clone();
     if send_ws(
         &mut socket,
         &ServerMessage::Authenticated {
@@ -1779,6 +2064,25 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
     let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
     loop {
         tokio::select! {
+            revoked = revocations.recv() => {
+                let still_valid = match revoked {
+                    Ok(id) => id != device_id,
+                    // Missed some revocations: check this device again.
+                    Err(broadcast::error::RecvError::Lagged(_)) => state.devices.authenticate(&auth.token).await.is_ok(),
+                    Err(broadcast::error::RecvError::Closed) => false,
+                };
+                if !still_valid {
+                    let _ = send_ws(&mut socket, &ServerMessage::Error { code: "revoked".into(), message: "este aparelho foi desconectado no computador".into() }).await;
+                    let _ = socket.send(Message::Close(None)).await;
+                    // Wait for the phone's close reply so the notice is not lost to a reset.
+                    let _ = timeout(Duration::from_secs(2), async {
+                        while let Some(Ok(message)) = socket.next().await {
+                            if matches!(message, Message::Close(_)) { break; }
+                        }
+                    }).await;
+                    break;
+                }
+            },
             workflow_event = workflow_events.recv() => match workflow_event {
                 Ok(event) => if send_ws(&mut socket, &ServerMessage::WorkflowEvent { event }).await.is_err() { break; },
                 Err(broadcast::error::RecvError::Lagged(_)) => { let _ = send_ws(&mut socket, &ServerMessage::Error { code: "workflow_resync_required".into(), message: "eventos de workflow perdidos; consulte /api/v1/workflow-executions".into() }).await; },
@@ -1895,7 +2199,7 @@ mod tests {
             std::env::temp_dir().join(format!("chel-device-{}.sqlite3", Uuid::new_v4()));
         let store = DeviceStore::open(path.clone()).unwrap();
         let token = "secret-test-token";
-        let id = store.add("test phone".into(), token).await.unwrap();
+        let (id, _) = store.add("test phone".into(), token).await.unwrap();
         let authenticated = store.authenticate(token).await.unwrap();
         assert_eq!(authenticated.id, id);
         store.revoke(id).await.unwrap();
@@ -2080,6 +2384,185 @@ mod chat_bridge_tests {
             assert_eq!(status, 401);
         }
         assert!(server.state.pairing.lock().await.is_none());
+        server.stop().await;
+        let _ = std::fs::remove_file(temp);
+    }
+
+    // ---- 1) Remote tasks: access comes from the PC, not from the client.
+
+    fn task(extra: serde_json::Value) -> RemoteTaskRequest {
+        let mut base = serde_json::json!({"provider": "claude_code", "prompt": "oi", "cwd": std::env::temp_dir()});
+        base.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn remote_task_cannot_widen_access_or_pick_a_command() {
+        let root = canonical_or_original(std::env::temp_dir());
+        let refused = |extra: serde_json::Value| remote_launch_request(task(extra), &root).unwrap_err().status;
+        assert_eq!(refused(serde_json::json!({"add_dirs": ["C:\\"]})), StatusCode::FORBIDDEN);
+        assert_eq!(refused(serde_json::json!({"allowed_tools": ["Bash"]})), StatusCode::FORBIDDEN);
+        assert_eq!(refused(serde_json::json!({"auto_mode": true})), StatusCode::FORBIDDEN);
+        assert_eq!(refused(serde_json::json!({"provider": "acp", "acp_command": ["calc.exe"]})), StatusCode::FORBIDDEN);
+        assert_eq!(refused(serde_json::json!({"provider": "acp", "acp_agent": "calc"})), StatusCode::BAD_REQUEST);
+        assert_eq!(refused(serde_json::json!({"provider": "acp"})), StatusCode::BAD_REQUEST);
+        assert_eq!(refused(serde_json::json!({"model": "--dangerously-skip-permissions"})), StatusCode::BAD_REQUEST);
+        assert_eq!(refused(serde_json::json!({"resume_id": "x & calc"})), StatusCode::BAD_REQUEST);
+        assert_eq!(refused(serde_json::json!({"cwd": "C:\\Windows"})), StatusCode::FORBIDDEN);
+        assert!(serde_json::from_value::<RemoteTaskRequest>(serde_json::json!({"provider": "codex", "prompt": "x", "cwd": ".", "system_note": "y"})).is_err(), "unknown fields are refused");
+
+        // Harmless defaults sent by a full AgentLaunchRequest are fine; the PC fills access in.
+        let ok = remote_launch_request(task(serde_json::json!({"add_dirs": [], "allowed_tools": [], "auto_mode": false, "model": "claude-opus-4-5[1m]", "effort": "high"})), &root).unwrap();
+        assert!(ok.add_dirs.is_empty() && ok.allowed_tools.is_empty() && !ok.auto_mode && ok.acp_command.is_empty() && ok.system_note.is_none());
+        let acp = remote_launch_request(task(serde_json::json!({"provider": "acp", "acp_agent": "opencode"})), &root).unwrap();
+        assert_eq!(acp.acp_command, vec!["opencode".to_string(), "acp".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn tasks_route_refuses_a_client_command_line_and_starts_nothing() {
+        let (server, temp) = start(ChatBridge::new()).await;
+        let port = server.info.port;
+        let token = format!("{}.{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        server.state.devices.add("phone".into(), &token).await.unwrap();
+        let body = serde_json::json!({"provider": "acp", "prompt": "oi", "cwd": std::env::temp_dir(), "acp_command": ["cmd", "/C", "calc"], "auto_mode": true, "add_dirs": ["C:\\"]});
+        let (status, _) = http(port, "POST", "/api/v1/tasks", Some(&token), Some(body)).await;
+        assert_eq!(status, 403);
+        assert!(server.state.processes.list_tasks().await.is_empty());
+        server.stop().await;
+        let _ = std::fs::remove_file(temp);
+    }
+
+    #[test]
+    fn chat_commands_carry_only_their_own_fields() {
+        let chat = ChatBridge::new();
+        let mut commands = chat.subscribe_commands();
+        chat.command(serde_json::json!({"type": "send", "chat_id": "c1", "prompt": "oi", "provider": "codex", "auto_mode": true, "add_dirs": ["C:\\"], "allowed_tools": ["Bash"], "acp_command": ["calc"]})).unwrap();
+        let sent = commands.try_recv().unwrap();
+        assert_eq!(sent, serde_json::json!({"type": "send", "chat_id": "c1", "prompt": "oi", "provider": "codex"}));
+        chat.command(serde_json::json!({"type": "send", "chat_id": "c1", "prompt": "oi", "provider": "acp"})).unwrap();
+        assert_eq!(commands.try_recv().unwrap()["provider"], "auto");
+        assert!(chat.command(serde_json::json!({"type": "toggle_auto", "chat_id": ["x"]})).is_err());
+        chat.command(serde_json::json!({"type": "allow_retry", "chat_id": "c1", "turn_id": "t1", "tools": ["Bash"]})).unwrap();
+        assert_eq!(commands.try_recv().unwrap(), serde_json::json!({"type": "allow_retry", "chat_id": "c1", "turn_id": "t1"}));
+    }
+
+    // ---- 2) The phone checks it is talking to its own PC before sending the token.
+
+    fn proof_is_valid(host_key: &str, binding: &str, proof: &str) -> bool {
+        use base64::Engine;
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let (Ok(key), Ok(raw)) = (b64.decode(host_key), b64.decode(proof)) else { return false };
+        if raw.len() != 40 { return false; }
+        let cipher = chacha20poly1305::XChaCha20Poly1305::new_from_slice(&key).unwrap();
+        cipher.decrypt(chacha20poly1305::XNonce::from_slice(&raw[..24]), Payload { msg: &raw[24..], aad: binding.as_bytes() }).is_ok()
+    }
+
+    #[tokio::test]
+    async fn pc_proves_itself_only_for_its_own_address_and_per_device() {
+        let (server, temp) = start(ChatBridge::new()).await;
+        let port = server.info.port;
+        let own = server.info.endpoints[0].clone();
+        server.create_pairing().await.unwrap();
+        let code = server.state.pairing.lock().await.as_ref().unwrap().code.clone();
+        let (status, paired) = http(port, "POST", "/api/v1/pair", None, Some(serde_json::json!({"pairing_code": code, "device_name": "Pixel"}))).await;
+        assert_eq!(status, 200);
+        let device = paired["device_id"].as_str().unwrap().to_string();
+        let host_key = paired["host_key"].as_str().unwrap().to_string();
+        let nonce = "0123456789abcdef0123456789abcdef";
+
+        let ask = |endpoint: String, device: String| http(port, "POST", "/api/v1/host-proof", None, Some(serde_json::json!({"device_id": device, "endpoint": endpoint, "nonce": nonce})));
+        let (status, body) = ask(own.clone(), device.clone()).await;
+        assert_eq!(status, 200, "{body}");
+        let proof = body["proof"].as_str().unwrap();
+        assert!(proof_is_valid(&host_key, &host_proof_binding(&device, &own, nonce), proof));
+        // A fake server relaying the challenge: the proof does not cover its address…
+        assert!(!proof_is_valid(&host_key, &host_proof_binding(&device, "https://evil.trycloudflare.com", nonce), proof));
+        // …and the PC refuses to sign for an address that is not its own.
+        assert_eq!(ask("https://evil.trycloudflare.com".into(), device.clone()).await.0, 403);
+        // Another device's key (e.g. a revoked phone, or someone with the board key) does not verify it.
+        assert!(!proof_is_valid(&new_host_key(), &host_proof_binding(&device, &own, nonce), proof));
+        assert_eq!(ask(own.clone(), Uuid::new_v4().to_string()).await.0, 404);
+        server.revoke_device(device.clone()).await.unwrap();
+        assert_eq!(ask(own.clone(), device).await.0, 404, "revoked devices get no proof");
+        server.stop().await;
+        let _ = std::fs::remove_file(temp);
+    }
+
+    #[tokio::test]
+    async fn devices_paired_before_host_keys_keep_working_and_get_one() {
+        let temp = std::env::temp_dir().join(format!("chel-legacy-{}.sqlite3", Uuid::new_v4()));
+        let token = "legacy-token";
+        {
+            let old = Connection::open(&temp).unwrap();
+            old.execute_batch("CREATE TABLE paired_devices (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_seen_at TEXT, revoked_at TEXT);").unwrap();
+            old.execute("INSERT INTO paired_devices(id, name, token_hash, created_at) VALUES ('old-phone', 'Moto', ?1, '2026-01-01T00:00:00Z')", params![hash_token(token)]).unwrap();
+        }
+        let store = DeviceStore::open(temp.clone()).unwrap();
+        assert_eq!(store.authenticate(token).await.unwrap().id, "old-phone", "old pairing still valid");
+        assert_eq!(store.host_key("old-phone".into()).await.unwrap(), None);
+        let key = store.ensure_host_key("old-phone".into()).await.unwrap();
+        assert_eq!(store.ensure_host_key("old-phone".into()).await.unwrap(), key, "stable once created");
+        assert_eq!(store.host_key("old-phone".into()).await.unwrap(), Some(key));
+        drop(store);
+        let _ = std::fs::remove_file(temp);
+    }
+
+    /// Same vector as apps/mobile/src/lib/hostProof.test.mjs: the phone's check matches the PC.
+    #[test]
+    fn host_proof_known_vector() {
+        use base64::Engine;
+        let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        let binding = host_proof_binding("dev-1", "https://a-b.trycloudflare.com/", "00112233445566778899aabbccddeeff");
+        assert_eq!(binding, "chel-host-proof-v1\ndev-1\nhttps://a-b.trycloudflare.com\n00112233445566778899aabbccddeeff");
+        let proof = host_proof(&key, &binding, [9u8; 24]).unwrap();
+        assert_eq!(proof, HOST_PROOF_VECTOR);
+    }
+    const HOST_PROOF_VECTOR: &str = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJgYEYfFeLFOVADJSzf2nA4g==";
+
+    // ---- 3) Revoking a device closes its open WebSocket.
+
+    #[tokio::test]
+    async fn revoking_a_device_closes_its_websocket() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+        let (server, temp) = start(ChatBridge::new()).await;
+        let token = format!("{}.{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let (id, _) = server.state.devices.add("phone".into(), &token).await.unwrap();
+        let other = format!("{}.{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        server.state.devices.add("other".into(), &other).await.unwrap();
+        let port = server.info.port;
+        let connect = |token: String| async move {
+            let (mut socket, _) = connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
+            socket.send(ClientMessage::Text(serde_json::json!({"type": "authenticate", "token": token}).to_string().into())).await.unwrap();
+            for _ in 0..2 { socket.next().await.unwrap().unwrap(); } // authenticated + snapshot
+            socket
+        };
+        let mut socket = connect(token).await;
+        let mut kept = connect(other).await;
+        server.revoke_device(id).await.unwrap();
+        let mut saw_revoked = false;
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(message) = socket.next().await {
+                match message {
+                    Ok(ClientMessage::Text(text)) => saw_revoked |= text.as_str().contains("\"revoked\""),
+                    Ok(ClientMessage::Close(_)) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        }).await;
+        assert!(closed.is_ok(), "socket of the revoked device stayed open");
+        assert!(saw_revoked);
+        // The other phone stays connected.
+        kept.send(ClientMessage::Text("ping".into())).await.unwrap();
+        let pong = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(message)) = kept.next().await {
+                if message.to_text().is_ok_and(|t| t.contains("\"pong\"")) { return true; }
+                if message.to_text().is_ok_and(|t| t.contains("revoked")) { return false; }
+            }
+            false
+        }).await;
+        assert_eq!(pong.ok(), Some(true), "the other phone was disconnected");
         server.stop().await;
         let _ = std::fs::remove_file(temp);
     }

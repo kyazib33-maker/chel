@@ -27,13 +27,15 @@ O Chel não pede chaves de API: usa o login que cada CLI já tem no seu PC.
 1. No PC: **Usar no celular → Ligar e gerar código**.
 2. No celular: abra o app Chel, toque em **Conectar** e leia o **QR Code**.
 
-A conexão vai por um **túnel HTTPS da Cloudflare** (cifrado), em casa ou fora, sem instalar nada a mais. O endereço do túnel muda quando o Chel reabre; o PC publica o endereço novo no [ntfy.sh](https://ntfy.sh) **cifrado** (XChaCha20-Poly1305, chave de 256 bits que só o celular pareado recebe, dentro do QR), e o celular reconecta sozinho. O Tailscale continua funcionando como opção, inclusive com o código digitado `CHEL-XXXX-…`.
+A conexão vai por um **túnel HTTPS da Cloudflare** (cifrado), em casa ou fora, sem instalar nada a mais no celular (no PC, o instalador do Windows também instala o Tailscale, se faltar). O endereço do túnel muda quando o Chel reabre; o PC publica o endereço novo no [ntfy.sh](https://ntfy.sh) **cifrado** (XChaCha20-Poly1305, chave de 256 bits entregue ao celular dentro do QR), e o celular reconecta sozinho. O Tailscale continua funcionando como opção, inclusive com o código digitado `CHEL-XXXX-…`.
 
 ## Segurança
 
 - O servidor do celular nunca escuta no endereço do Wi-Fi: só internamente (para o túnel) ou no endereço Tailscale.
-- Todo acesso remoto exige a chave do aparelho (guardada só como hash SHA-256 no PC; dá para desconectar cada aparelho). O QR vale 3 minutos, serve uma vez, e 5 erros cancelam o pareamento.
-- `cloudflared` é baixado uma vez e só é usado se tiver a assinatura da Cloudflare. Para guardá-lo em outro disco, defina `CHEL_TOOLS_DIR` (ex.: `D:\Chel\tools`).
+- Fora o teste de status (`/health`), o pareamento e a prova de identidade do PC, todo acesso remoto exige a chave do aparelho (guardada só como hash SHA-256 no PC; dá para desconectar cada aparelho). O QR vale 3 minutos, serve uma vez, e 5 erros cancelam o pareamento.
+- Antes de mandar a chave para um endereço novo lido no ntfy.sh, o celular pede ao PC uma prova feita com um segredo só daquele aparelho; desconectar um aparelho fecha também a conexão que ele tiver aberta.
+- `cloudflared` é baixado uma vez e só é aceito se tiver a assinatura da Cloudflare (conferida no download). Para guardá-lo em outro disco, defina `CHEL_TOOLS_DIR` (ex.: `D:\Chel\tools`).
+- Um celular pareado tem controle total sobre o PC, inclusive para ligar o modo automático: pareie só aparelhos seus.
 - Os processos das IAs são encerrados junto com o Chel.
 - Detalhes e limites: [`SECURITY.md`](SECURITY.md).
 
