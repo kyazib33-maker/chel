@@ -4,6 +4,8 @@ Chel é um app para conversar com várias IAs de programação ao mesmo tempo, n
 
 O Chel não pede chaves de API: usa o login que cada CLI já tem no seu PC.
 
+**Versão atual:** 0.2.8.
+
 **Baixar:** [última versão](https://github.com/kyazib33-maker/chel/releases/latest) — `Chel_x.y.z_x64-setup.exe` (Windows) e `Chel_x.y.z_android-arm64.apk` (Android).
 
 ## O que ele faz
@@ -15,6 +17,8 @@ O Chel não pede chaves de API: usa o login que cada CLI já tem no seu PC.
 - **Agentes ACP:** qualquer agente que fale o [Agent Client Protocol](https://agentclientprotocol.com) entra pelo mesmo chat. Já vêm cadastrados OpenCode, Gemini CLI, Qwen Code, goose, Kimi CLI, GitHub Copilot e Auggie; o Chel usa os que estiverem instalados.
 - **Modelos locais:** com o OpenCode configurado para o [Ollama](https://ollama.com), o Chel tem uma reserva que funciona sem cota e sem internet (mais lenta e mais simples que as IAs na nuvem).
 - **Modo automático (⚡):** por conversa, as IAs trabalham sem pedir permissão, com acesso total ao PC. Pede confirmação ao ligar.
+- **Mensagens longas:** texto grande colado no chat vai automaticamente para um arquivo `.txt` temporário, que a IA lê (evita o erro 206 do Windows).
+- **Erros claros:** quando uma IA falha, o chat mostra o motivo real do erro, e não só o código de saída.
 - **Permissões pelo chat:** quando uma IA é bloqueada, o chat mostra o que ela precisava e um botão **Permitir e repetir**.
 - **Atualização automática:** o PC baixa, instala e reabre sozinho (assinatura verificada); o celular avisa e baixa o APK novo.
 
